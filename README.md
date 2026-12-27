@@ -15,7 +15,7 @@ Lets a [JetKVM Mini W](https://github.com/jetkvm/mini) press the power button of
 |---|---|---|
 | JetKVM Mini **W** | the KVM | only the Wi-Fi version has the radio chip |
 | M5Stack NanoC6 and Unit Relay | computers with free power pins on the mainboard | an ESP32-C6 with a relay on pin G2; the pins can be changed in `menuconfig` for other ESP32-C6 boards, which nobody has tried. Not the 4-Relay unit and not a solid-state relay |
-| SwitchBot Bot | computers whose button must be pressed from outside, such as a Mac mini | the classic one with a CR2 battery, not "Bot Rechargeable"; without a password. The Mac mini of 2024 has its button underneath |
+| SwitchBot Bot | computers whose button must be pressed from outside, such as a Mac mini | the classic one with a CR2 battery, not "Bot Rechargeable"; without a password. It must tell its hold time. If pairing ends with "the finger reported an error", update its firmware in the SwitchBot app. The Mac mini of 2024 has its button underneath |
 | A 5 V supply of its own, always on | the KVM (port EXT) and the board | a computer that is off may give no power on its USB ports |
 
 One KVM presses one button.
@@ -123,7 +123,7 @@ In this order, each step before the next:
   - [`rpc-own-response`](jetkvm-mini/patches/esp_hosted-2.12.3-rpc-own-response.patch): two tasks of the Mini that asked the radio chip at the same time got each other's answer. JetKVM's own firmware then sometimes starts without a network address, too.
   - [`hci-rx-guard`](jetkvm-mini/patches/esp_hosted-2.12.3-hci-rx-guard.patch): a Bluetooth packet that came after Bluetooth was switched off went into freed memory. Espressif fixed this in a later version.
 - NimBLE waits 20 seconds for every answer of the radio chip. If that chip stays silent, the message takes up to about two and a half minutes. A press that is not over after 5 minutes restarts the KVM.
-- The KVM also restarts itself when its radio chip has not answered for a minute, even in the middle of a press, and ten minutes after a start at which that chip did not start. JetKVM's own firmware stayed off the network for good in the emulator when that chip alone had restarted.
+- The KVM also restarts itself when its radio chip has not answered for a minute, even in the middle of a press, and ten minutes after a start at which that chip did not start. JetKVM's own firmware stayed off the network for good in the emulator when that chip alone had restarted. After a restart of this kind, the Mini reads its flash in the slower of its two modes until the next normal restart, because JetKVM's firmware takes it for a crash.
 - The relay board restarts itself when Bluetooth does not work for 40 seconds, and once a day when nothing is going on. It never does that during a press, unless its own program hangs; then the restart opens the relay.
 - Nobody notices by itself that the board has no power or the Bot's battery is empty. Press once in a while, or look at the battery level in the panel after a press.
 - The power light in the panel shows the state of the USB connection. A computer that sleeps may look as if it were off.

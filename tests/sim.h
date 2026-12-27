@@ -26,7 +26,7 @@ extern struct sim {
     int presses;      /* since the owner last set it to 0 */
     int press_ms;     /* length of the last one */
     bool pressing;    /* relay closed, or the finger is down */
-    bool press_cut;   /* the board lost its power during the last one */
+    bool press_cut;   /* the last one was cut short: the board lost its power, or the finger its link */
     int finger_hold;  /* seconds the finger will stay down next time */
     bool finger_there;
 

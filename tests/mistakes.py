@@ -78,7 +78,8 @@ MISTAKES = {  # name: (file, right, wrong)
         '        paired = s_window_open; /* the same KVM again: it keeps its key */\n        close_window();\n', '        paired = s_window_open;\n'),
     'the list stays on the panel after a press': (BUTTON, '        s_found_count = 0;\n        (void)esp_timer_stop', '        (void)esp_timer_stop'),
     'the list stays on the panel after pairing': (BUTTON, '    s_found_count = 0; /* one stray tap in the old list would replace it */\n', ''),
-    'the finger keeps the long hold time': (CLIENT, '    (void)bot_set_hold(0, &answer);\n', '    (void)answer;\n'),
+    'the finger keeps the long hold time': (CLIENT, 'return bot_set_hold(0, &answer) == 0 ?', 'return (void)answer, true ?'),
+    'a link that broke late in a long press goes unnoticed': (CLIENT, 'return bot_set_hold(0, &answer) == 0 ?', 'return bot_set_hold(0, &answer) >= 0 ?'),
     'the KVM hangs for ever with Bluetooth': (BUTTON, '    (void)esp_timer_start_once(s_job_timer, JOB_MAX_MS * 1000ULL);\n', ''),
 }
 

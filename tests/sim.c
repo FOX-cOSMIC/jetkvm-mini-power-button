@@ -1037,6 +1037,14 @@ static void finger_up(void *arg)
 
 static void finger_link_lost(void *arg) { end_link(arg, LINK_GONE_MS, LINK_GONE_MS); }
 
+static void finger_lets_go(void *arg)
+{
+    finger_link_lost(arg);
+    sim.press_ms -= w.finger_busy_until - 500 - sim.now;
+    sim.press_cut = true;
+    finger_up(NULL);
+}
+
 static int finger_does(struct question *q)
 {
     static const uint8_t OK = 1, FAILED = 2, BUSY = 3, LOW_BATTERY = 6;
@@ -1066,9 +1074,13 @@ static int finger_does(struct question *q)
     if (does && press) {
         sim.presses++;
         sim.press_ms = sim.finger_hold * 1000;
+        sim.press_cut = false;
         sim.pressing = true;
         say("the finger goes down for %d s", sim.finger_hold);
         w.finger_busy_until = sim.now + sim.press_ms + 500;
+        const int gone = sim.finger_hold > 9 ? FAULT("link during a long press", "!gone after 7 s, and the finger lets go",
+                                                     "!gone after 9 s, and the finger lets go") : 0;
+        if (gone > 0) (void)later(gone == 1 ? 7000 : 9000, WORLD, finger_lets_go, q->link);
         (void)later(sim.press_ms, WORLD, finger_up, NULL);
     }
     if (f == 10) (void)later(1000, WORLD, finger_link_lost, q->link);

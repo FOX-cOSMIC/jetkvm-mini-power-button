@@ -32,9 +32,9 @@ if [ ! -e c5/src/slave/build/network_adapter.elf ]; then
   export IDF_TOOLS_PATH=$PB_WORK/c5/tools
   c5/idf/install.sh esp32c5
   rm -rf c5/src; mkdir c5/src; cp -R "$hosted/slave" "$hosted/common" c5/src/
-  (
-    . c5/idf/export.sh > /dev/null
-    cd c5/src; patch -p1 < "$PB_WORK/mini/components/jetkvm_c5_wifi/firmware/esp-hosted-mcu-2.12.3-sta-tx-wait.patch"
+  ( # "set -e" does not count in here
+    . c5/idf/export.sh > /dev/null && cd c5/src || exit 1
+    patch -p1 < "$PB_WORK/mini/components/jetkvm_c5_wifi/firmware/esp-hosted-mcu-2.12.3-sta-tx-wait.patch" || exit 1
     echo CONFIG_ESP_SDIO_STREAMING_MODE=n > jetkvm.defaults
     cd slave; export SDKCONFIG_DEFAULTS="sdkconfig.defaults;../jetkvm.defaults"
     idf.py set-target esp32c5 && idf.py build

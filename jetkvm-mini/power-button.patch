@@ -970,9 +970,18 @@ index a47a7e0..e12f381 100644
  
  /* The buffers that a control context points into. */
 diff --git a/docs/api.md b/docs/api.md
-index d15d097..8352bbb 100644
+index d15d097..f3f89d8 100644
 --- a/docs/api.md
 +++ b/docs/api.md
+@@ -177,7 +177,7 @@ The methods are the methods of the web UI. They follow the firmware version, and
+ 
+ ## Differences from the JetKVM
+ 
+-- The Mini has no power control extension, no serial console extension, and no shell of its own. The MCP server has no `serial` and `shell` tools, and `power` has the `wake` action only.
++- The Mini has no serial console extension and no shell of its own. Its power control extension presses the power button through a Bluetooth relay board or a SwitchBot Bot, with `setATXPowerAction` and `getPowerButton`. The MCP server has no `serial` and `shell` tools, and `power` has the `wake` action only.
+ - The Mini runs one API call at a time. While a `terminal` call waits for output, the other calls wait.
+ - The Mini limits the rate of the output that `terminal` reads. The JetKVM does not.
+ - `list_methods` gives the method names without their parameters.
 @@ -208,7 +208,7 @@ components/jetkvm_api/tests/test_api_reference.py --update
  
  ### Admin
@@ -1475,10 +1484,10 @@ index 7d4ec82..d1d4ab8 100644
        )}
 diff --git a/frontend/jetkvm-ui/src/components/extensions/PowerButtonSetup.tsx b/frontend/jetkvm-ui/src/components/extensions/PowerButtonSetup.tsx
 new file mode 100644
-index 0000000..8cda448
+index 0000000..75df17d
 --- /dev/null
 +++ b/frontend/jetkvm-ui/src/components/extensions/PowerButtonSetup.tsx
-@@ -0,0 +1,309 @@
+@@ -0,0 +1,341 @@
 +import { useCallback, useEffect, useState } from "react";
 +import { create } from "zustand";
 +import { createJSONStorage, persist } from "zustand/middleware";
@@ -1540,6 +1549,7 @@ index 0000000..8cda448
 +const POLL_MS = 1000;
 +const RESULT_KEPT_MS = 600_000; // like the KVM
 +const STATE_TIMEOUT_MS = 30_000; // on a slow line a late state is better than none
++const STATE_OLD_MS = 5000; // the page may have slept, and somebody else pressed or paired meanwhile
 +
 +/** What is left of a tap once the KVM told its state after it. */
 +function follow(tap: Tap & { settled: number }, now: PowerButton): Tap | null {
@@ -1547,7 +1557,12 @@ index 0000000..8cda448
 +  const busy = now.phase !== "idle";
 +  // The KVM knows more about it than we do, or does something else by now
 +  if ((counted && (busy || now.lastPress)) || (tap.over && busy)) return null;
-+  if (tap.over) return Date.now() - tap.settled < RESULT_KEPT_MS ? tap : null;
++  if (tap.over) {
++    // After ten minutes nothing is shown any more. The tap stays: the KVM may keep the result of an
++    // earlier press for longer than that, because it counts anew after a restart.
++    const result = Date.now() - tap.settled < RESULT_KEPT_MS ? tap.result : "";
++    return { ...tap, result, before: Math.min(tap.before, now.presses) };
++  }
 +  // Same number: the tap never arrived. A smaller one: the KVM could not save the last ones.
 +  const same = now.presses === tap.before && !tap.accepted;
 +  return { ...tap, over: true, result: same ? "not-pressed" : "unclear" };
@@ -1560,20 +1575,26 @@ index 0000000..8cda448
 +export function usePowerButton() {
 +  const { request } = useJsonRpc();
 +  const [state, setState] = useState<PowerButton | null>(null);
++  const [stateAsked, setStateAsked] = useState(0);
 +  const tap = useTap(store => store.tap);
 +
-+  const refresh = useCallback(async () => {
-+    const asked = Date.now();
-+    const resp = await request("getPowerButton", {}, STATE_TIMEOUT_MS);
-+    if (typeof resp === "string" || "error" in resp) return;
-+    const now = resp.result as unknown as PowerButton;
-+    setState(now);
-+    // A state from before the tap was settled says nothing about it
-+    const last = useTap.getState().tap;
-+    if (last?.settled != null && asked >= last.settled) {
-+      setTap(follow({ ...last, settled: last.settled }, now));
-+    }
-+  }, [request]);
++  const refresh = useCallback(
++    async (timeout = STATE_TIMEOUT_MS) => {
++      const asked = Date.now();
++      const resp = await request("getPowerButton", {}, timeout);
++      if (typeof resp === "string" || "error" in resp) return null;
++      const now = resp.result as unknown as PowerButton;
++      setState(now);
++      setStateAsked(asked);
++      // A state from before the tap was settled says nothing about it
++      const last = useTap.getState().tap;
++      if (last?.settled != null && asked >= last.settled) {
++        setTap(follow({ ...last, settled: last.settled }, now));
++      }
++      return now;
++    },
++    [request],
++  );
 +
 +  useEffect(() => {
 +    let open = true;
@@ -1600,6 +1621,26 @@ index 0000000..8cda448
 +  const press = async (action: string, name: string) => {
 +    if (!state) return;
 +    const tap = { before: state.presses, accepted: false, over: false, result: "pressing" };
++    if (Date.now() - stateAsked > STATE_OLD_MS) {
++      // Until the number is known, a reloaded page must not take the press of somebody else for this one
++      setTap({ ...tap, before: Number.MAX_SAFE_INTEGER, settled: null });
++      const now = await refresh(REQUEST_MS);
++      // Another button than the one on the screen: the panel shows the new one now, and waits for a new tap
++      if (!now || now.button?.id !== state.button?.id) {
++        setTap({
++          ...tap,
++          before: Number.MAX_SAFE_INTEGER,
++          settled: Date.now(),
++          over: true,
++          result: "not-pressed",
++        });
++        if (now) return;
++        const error = m.power_button_no_connection();
++        notifications.error(m.atx_power_control_send_action_error({ action: name, error }));
++        return;
++      }
++      tap.before = now.presses;
++    }
 +    setTap({ ...tap, settled: null });
 +    const resp = await request("setATXPowerAction", { action });
 +    const settled = Date.now();

@@ -424,10 +424,11 @@ static pb_result_t bot_pressed(uint8_t hold_s)
 {
     if (hold_s == 0) return PB_RESULT_DONE;
     if (xSemaphoreTake(s_closed, pdMS_TO_TICKS(hold_s * 1000U + 1000U)) == pdTRUE) return PB_RESULT_UNKNOWN;
-    /* Somebody may use the finger's own app next: leave it as it was. */
+    /* Somebody may use the finger's own app next: leave it as it was. Its answer
+     * also proves that the link was still there: one that broke in the last few
+     * seconds has not been noticed yet. */
     uint8_t answer;
-    (void)bot_set_hold(0, &answer);
-    return PB_RESULT_DONE;
+    return bot_set_hold(0, &answer) == 0 ? PB_RESULT_DONE : PB_RESULT_UNKNOWN;
 }
 
 static outcome_t press_bot(job_t *job, pb_report_t *report)
@@ -495,6 +496,12 @@ static outcome_t pair_bot(job_t *job, pb_report_t *report)
     int rc = open_bot();
     if (rc == 0) rc = bot_state(&answer, &state, report);
     if (bot_refused(rc, answer, report)) return STEP_FINAL;
+    if (rc == BLE_HS_EBADDATA && answer == BOT_OK) {
+        /* It answers, but does not tell its hold time: no other try changes that. */
+        report->result = PB_RESULT_REFUSED;
+        report->last_error = rc;
+        return STEP_FINAL;
+    }
     if (rc == 0 && answer == BOT_OK && !state.press_mode) {
         const uint8_t set_press_mode[4] = { 0x57, 0x03, 0x64, 0x00 };
         rc = bot_ask(set_press_mode, sizeof(set_press_mode), 5000, &answer);

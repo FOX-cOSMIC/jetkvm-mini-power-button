@@ -385,12 +385,21 @@ check("an old view, no connection: not pressed", await seen("power_button_not_pr
 await set("net.lose", "");
 await wait(35000);
 check("the press of somebody else is not taken for it", await seen("power_button_not_pressed"));
+await set("mini.presses", 6);
+await wait(1500);
+check("but the next one of somebody else is shown", await seen("power_button_pressed"));
+await set("net.lose", "all");
+await wait(8000);
+await set("mini.button", { ...BOARD, id: "D0:00:00:00:4A:21" });
+await set("net.lose", "");
+check("an old view, and another button by now: nothing sent", (await tap()) === "");
+check("an old view, and another button by now: says so", await seen("power_button_not_pressed"));
 await set("net.lose", "answers");
 await wait(8000);
 await set("net.lose", "");
 await tap();
 await wait(35000); // the question from before is given up only then
-check("an old view, but a connection: pressed once", (await presses()) === 6);
+check("an old view, but a connection: pressed once", (await presses()) === 7);
 check("an old view, but a connection: confirmed", await seen("power_button_pressed"));
 
 // The KVM keeps a result for ten minutes, but counts anew when it restarts, so it may keep it longer than the page

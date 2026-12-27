@@ -970,6 +970,7 @@ ODD = {
     'long press': (dict(lets_go=True), 'pressed', [LONG]),
     'long press, link breaks': (dict(), 'unclear', [LONG]),
     'long press, link breaks, arm goes up': (dict(lets_go=True), 'unclear', None),
+    'long press, link breaks late, arm goes up': (dict(lets_go=True), 'unclear', None),
 }
 
 async def finger_odd(w):
@@ -978,6 +979,10 @@ async def finger_odd(w):
     w.note, (odd, wanted, lengths) = list(ODD.items())[w.number % len(ODD)]
     await w.fill(1, 0, [dict()])
     kvm, bot = w.kvms[0], w.bots[0]
+    if 'tell' in w.note:
+        bot.tells_hold = False
+        expect('pairing without a hold time', await kvm.pair(bot.id), 'finger-refused')
+        bot.tells_hold = True
     expect('pairing', await kvm.pair(bot.id), 'paired')
     for name, value in odd.items():
         setattr(bot, name, value)
@@ -987,7 +992,7 @@ async def finger_odd(w):
     if 'link breaks' in w.note:
         while not bot.presses and not pressing.done():
             await asyncio.sleep(0.05)
-        await asyncio.sleep(w.random.uniform(0.5, 5))
+        await asyncio.sleep(w.random.uniform(*((7, 10) if 'late' in w.note else (0.5, 5))))
         w.radio.silence(6)
     expect('press', await pressing, wanted)
     done = [3000 if abs(ms - 3000) < SLACK_MS else ms for ms in (await w.lengths())[0]]
