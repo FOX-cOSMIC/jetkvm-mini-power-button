@@ -1,5 +1,5 @@
 #!/bin/bash
-# usage: esp-emu/all.sh; everything with the complete firmware, about an hour (needs setup.sh mini esp-emu)
+# usage: esp-emu/all.sh; everything with the complete firmware, about half an hour (needs setup.sh mini esp-emu)
 # Results: run/real_<scenario>.txt; the log of a failed trial: run/real_fail_<scenario>_<number>.log
 cd "$(dirname "$0")/.." || exit 1
 export PB_WORK=${PB_WORK:-$(cd .. && pwd)/.work}; R=$PB_WORK/run; files=()

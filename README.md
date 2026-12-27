@@ -85,14 +85,14 @@ If the KVM itself restarts during a press, it reports "unclear" afterwards. A re
 Run them:
 
 ```sh
-tests/run.sh                             # a minute and a half, needs ESP-IDF 6.0.2 (simulation/setup.sh fetches it)
-tests/run.sh deep                        # 10 to 15 minutes
+tests/run.sh                             # 2 to 5 minutes, needs ESP-IDF 6.0.2 (simulation/setup.sh fetches it)
+tests/run.sh deep                        # 15 to 25 minutes
 simulation/setup.sh                      # about 5 GB
 simulation/pairing_groups.sh a           # one group of scenarios, a to s
-simulation/all_groups.sh                 # everything, about an hour and a half
+simulation/all_groups.sh                 # everything, a good hour
 simulation/setup.sh mini esp-emu         # the complete firmware as well; not on a Mac with an Intel chip
 .work/venv/bin/python simulation/esp-emu/real.py relay_quiet 1   # one scenario with it
-simulation/esp-emu/all.sh                # all of them, about an hour
+simulation/esp-emu/all.sh                # all of them, about half an hour
 .work/venv/bin/python simulation/mistakes.py build   # deliberate mistakes that the tests must notice
 .work/venv/bin/python simulation/mistakes.py run
 ```

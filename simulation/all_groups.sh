@@ -1,5 +1,5 @@
 #!/bin/bash
-# usage: all_groups.sh; everything about pairing and pressing, about an hour and a half
+# usage: all_groups.sh; everything about pairing and pressing, a good hour
 cd "$(dirname "$0")" || exit 1
 R=${PB_WORK:-$(cd .. && pwd)/.work}/run
 rm -f "$R"/pairing_*.txt "$R"/pairing_*.err "$R"/press_*.txt "$R"/fail_*.log

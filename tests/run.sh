@@ -1,8 +1,8 @@
 #!/bin/bash
 # usage: tests/run.sh [deep]
 # Runs the firmware's real C files on this computer and lets everything go
-# wrong that can. Up to 2 faults in every combination take about a minute and
-# a half, "deep" tries up to 3 and takes ten to fifteen.
+# wrong that can. Up to 2 faults in every combination take two to five
+# minutes, "deep" tries up to 3 and takes 15 to 25.
 # Needs cc, c++, patch, Python 3 and ESP-IDF 6.0.2 (IDF_PATH, or .work/idf from simulation/setup.sh).
 here=$(cd "$(dirname "$0")" && pwd); repo=$(dirname "$here")
 export PB_WORK=${PB_WORK:-$repo/.work}
