@@ -22,6 +22,8 @@ MISTAKES = {  # name: (file, right, wrong)
         '    relay_set(true); relay_set(false);\n    if (save() != ESP_OK) {\n        s_status = before;'),
     'an interrupted press counts as done': (BOARD, 'PB_STATE_INTERRUPTED : saved.state', 'PB_STATE_DONE : saved.state'),
     'every press is a long one': (BOARD, '    s_hold_ms = hold_ms;\n', '    s_hold_ms = 11000;\n'),
+    'a connection that NimBLE reported as failed stays': (BOARD,
+        '        if (!known) (void)ble_gap_terminate(event->connect.conn_handle, BLE_ERR_REM_USER_CONN_TERM);\n', '        (void)known;\n'),
     'the relay closes without the guard timer': (BOARD, '* 1000U) == ESP_OK;\n', '* 1000U) != 12345;\n'),
     'the board keeps a new key only in memory': (BOARD,
         'esp_err_t error = nvs_set_blob(nvs, "key", link->new_key, sizeof(link->new_key));', 'esp_err_t error = ESP_OK;'),

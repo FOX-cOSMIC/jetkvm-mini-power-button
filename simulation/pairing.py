@@ -331,7 +331,7 @@ async def power_during(w):
     first = None if victim is kvm else await pairing
     knows = (await kvm.view())['button'] is not None
     result = await kvm.press() if knows else 'none'
-    if first == 'paired':
+    if first == 'paired' or knows:  # the KVM may know a button only after the board has said yes
         expect('press after "paired"', result, 'pressed')
     if result != 'pressed':  # do what the panel says: once more, with the button held
         expect('no press', await w.pressed(), [0])
@@ -370,7 +370,7 @@ async def power_exact(w):
     first = None if victim is kvm else await pairing
     knows = (await kvm.view())['button'] is not None
     result = await kvm.press() if knows else 'none'
-    if first == 'paired':
+    if first == 'paired' or knows:
         expect('press after "paired"', result, 'pressed')
     if result != 'pressed':
         expect(f'second pairing after {first}/{result}', await kvm.pair(board.id, board), 'paired')
@@ -789,13 +789,14 @@ async def lose(w, way, which, job, many=1):
         honest(first, count)
     else:
         expect('paired in the end', (first, count), ('paired', 0))
-    said, over = None, time.monotonic()
+    said, over, tries = None, time.monotonic(), 0
     while said != 'pressed' and time.monotonic() - over < 120:
+        tries += 1
         said = await kvm.press(patience=240)
         honest(said, (await w.pressed())[0] - count)
         count = (await w.pressed())[0]
     expect('works again', said, 'pressed')
-    return first
+    return first if tries == 1 else f'{first}, and the next press worked at try {tries}'
 
 async def command_lost(w): return await lose(w, 'to', 'kvm', 'press')
 async def event_lost(w): return await lose(w, 'from', 'kvm', 'press')
@@ -864,6 +865,7 @@ async def little_memory(w):
         if said == 'ok':
             view = await kvm.until(lambda v: v['phase'] == 'idle' or v['found'], 130)
             said = 'found' if view['found'] else view['lastSetup']
+        expect('an honest word', said in ('found', 'no-bluetooth'), True)
     count = (await w.pressed())[0]
     expect('memory', await kvm.ask('MEMORY 0'), 'ok')
     if job == 'search':
@@ -1134,6 +1136,7 @@ async def kvm_clocks(w):
 
 SWEEPS = {'command_lost', 'event_lost', 'command_lost_pairing', 'event_lost_pairing', 'board_event_lost_pairing',
           'board_command_lost', 'board_event_lost'}  # try the 1st, 2nd, 3rd ... of something, up to the last one
+BAD_RADIO = {'relay_busy', 'relay_poor', 'finger_random', 'finger_public'}  # a second try is allowed, but not for most of them
 
 
 async def trial(name, number):
@@ -1156,6 +1159,10 @@ async def explain(world, error, file):
     still, nothing else is wrong and nobody saw a false result."""
     stopped, hung = await emulator_stopped((*world.kvms, *world.boards))
     trouble = world.trouble()
+    presses = sum('@RELAY 1' in text for board in world.boards for _, text in board.log) + sum(len(b.presses) for b in world.bots)
+    taps = sum(kvm.taps for kvm in world.kvms)
+    if presses > taps:
+        trouble = f'{presses} presses for {taps} taps {trouble}'
     text = ' '.join(str(part) for part in (f'{type(error).__name__}: {error}', world.note, trouble, hung) if part)
     with open(file, 'w') as log:
         log.write(text + '\n' + ''.join(traceback.format_exception(error)))
@@ -1211,9 +1218,11 @@ async def main():
     for number, (error, _) in sorted(counted.items()):
         if error:
             print(f'   {number}: {error}')
+    again = sum(isinstance(v, str) and v.startswith('first ') for v in good)
     wrong = {'planned cases without a result: ' + ', '.join(map(str, missing)): missing,
              'more excused than allowed': len(excused) > allowance(planned),
-             'the last packet was not reached, plan more trials': name in SWEEPS and not absent}
+             'the last packet was not reached, plan more trials': name in SWEEPS and not absent,
+             f'{again} needed a second try': name in BAD_RADIO and again > 0.7 * len(good)}
     for text in (text for text, is_wrong in wrong.items() if is_wrong):
         print(f'   FAILED {text}')
     sys.exit(0 if len(good) == len(exist) > 0 and not any(wrong.values()) else 1)

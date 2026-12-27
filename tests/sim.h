@@ -50,6 +50,9 @@ void sim_task(int device, void (*run)(void *), void *arg);
 bool board_visible(void);
 /* The board tells everybody that a new key is welcome. */
 bool board_window_open(void);
+/* A stranger connects to the board and stays. NimBLE may report such a connection as failed although it is there. */
+void sim_stranger(bool failed);
+bool sim_stranger_there(void);
 /* Both devices lose their power for a second. */
 void sim_unplug(void);
 /* Another relay board takes the place of this one, and with the next call this one is back. */

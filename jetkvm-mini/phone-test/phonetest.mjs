@@ -411,10 +411,41 @@ await set("next.press", "finger-refused");
 await tap();
 await wait(5000);
 check("the finger refuses: explained", await seen("power_button_finger_refused"));
+// The words of jetkvm_power_button.c; the simulations check that the KVM says them
+for (const [word, key] of [
+  ["wrong-mode", "wrong_mode"],
+  ["battery-empty", "battery_empty"],
+  ["password", "password"],
+  ["refused", "refused"],
+  ["not-pressed", "not_pressed"],
+]) {
+  await set("next.press", word);
+  await tap();
+  await wait(5000);
+  check(`a press ends in "${word}": explained`, await seen(`power_button_${key}`));
+}
 await set("next.press", "a new word");
 await tap();
 await wait(5000);
 check("a word the page does not know: unclear", await seen("power_button_unclear"));
+
+await open();
+await power.waitFor();
+for (const [word, key] of [
+  ["hold-button", "setup_hold_button"],
+  ["not-saved", "setup_not_saved"],
+  ["no-bluetooth", "setup_no_bluetooth"],
+  ["battery-empty", "battery_empty"],
+  ["password", "password"],
+  ["finger-refused", "setup_finger_refused"],
+]) {
+  await set("next.setup", word);
+  await button("power_button_search").tap();
+  await wait(2000);
+  await page.locator("li button:enabled").first().tap();
+  await wait(4000);
+  check(`pairing ends in "${word}": explained`, await seen(`power_button_${key}`));
+}
 
 await open(OLD);
 await appears(text("power_button_pressed"));

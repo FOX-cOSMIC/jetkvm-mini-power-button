@@ -91,10 +91,13 @@ simulation/setup.sh                      # about 5 GB
 simulation/pairing_groups.sh a           # one group of scenarios, a to s
 simulation/all_groups.sh                 # everything, about an hour and a half
 simulation/setup.sh mini esp-emu         # the complete firmware as well; not on a Mac with an Intel chip
-.work/venv/bin/python simulation/esp-emu/real.py relay_quiet 1
+.work/venv/bin/python simulation/esp-emu/real.py relay_quiet 1   # one scenario with it
+simulation/esp-emu/all.sh                # all of them, about an hour
 .work/venv/bin/python simulation/mistakes.py build   # deliberate mistakes that the tests must notice
 .work/venv/bin/python simulation/mistakes.py run
 ```
+
+Every script ends with 0 only if everything has passed. The test of the panel on a simulated phone runs in a browser; the first lines of [`phonetest.mjs`](jetkvm-mini/phone-test/phonetest.mjs) say how.
 
 ## Check first on real hardware
 

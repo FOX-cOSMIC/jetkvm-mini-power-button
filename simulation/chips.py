@@ -413,11 +413,15 @@ class Chip:
 class Kvm(Chip):
     """What the panel does: ask, look, wait."""
     known = frozenset()  # boards it has a key for: it may show them as ready without a held button
+    taps = 0  # that it has accepted, or has not answered yet
 
     async def ask(self, text):
+        self.taps += text.startswith('PRESS')
         self.send(text)
         values, _ = await self.expect('ANSWER', 40)
-        return ' '.join(values)
+        answer = ' '.join(values)
+        self.taps -= text.startswith('PRESS') and answer != 'ok'
+        return answer
 
     async def view(self):
         self.send('VIEW')

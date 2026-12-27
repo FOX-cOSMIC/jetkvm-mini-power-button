@@ -103,6 +103,7 @@ static struct {
     bool swapped;
     struct host host[2];
     struct link links[LINKS];
+    struct link *stranger;
     uint16_t next_conn;
     struct attempt *attempt;
     struct scan *scan;
@@ -775,6 +776,25 @@ int ble_gap_connect(uint8_t own, const ble_addr_t *peer, int32_t ms, const struc
     (void)later(100, WORLD, try_connect, w.attempt);
     return 0;
 }
+
+static void stranger_failed(void *arg)
+{
+    const struct link *link = arg;
+    struct ble_gap_event event = { .type = BLE_GAP_EVENT_CONNECT, .connect = { BLE_HS_EAGAIN, link->conn } };
+    (void)w.board_cb(&event, NULL);
+}
+
+void sim_stranger(bool failed)
+{
+    const uint16_t conn = ++w.next_conn;
+    w.stranger = &w.links[conn % LINKS];
+    *w.stranger = (struct link){ .conn = conn, .up = { false, true } };
+    w.advertising = false;
+    say("a stranger connects%s", failed ? ", and the board is told that it failed" : "");
+    (void)later(0, BOARD, failed ? stranger_failed : board_connected, w.stranger);
+}
+
+bool sim_stranger_there(void) { return w.stranger != NULL && w.stranger->up[BOARD]; }
 
 int ble_gap_conn_active(void) { return w.attempt != NULL; }
 int ble_gap_conn_cancel(void)

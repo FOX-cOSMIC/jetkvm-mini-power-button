@@ -2,8 +2,9 @@
 # usage: pairing_groups.sh <group>; one to four minutes each, about 20 emulated chips at most
 # Results: run/pairing_<scenario>.txt; the log of a failed trial: run/fail_<scenario>_<number>.log
 cd "$(dirname "$0")" || exit 1
-export PB_WORK=${PB_WORK:-$(cd .. && pwd)/.work}; R=$PB_WORK/run
-go() { { "$PB_WORK/venv/bin/python" pairing.py "$1" "$2" "$3" 2> "$R/pairing_$1.err"; echo "exit $?"; } > "$R/pairing_$1.txt" & }
+export PB_WORK=${PB_WORK:-$(cd .. && pwd)/.work}; R=$PB_WORK/run; files=()
+[ -d "$R" ] || { echo "run simulation/setup.sh first"; exit 1; }
+go() { files+=("$R/pairing_$1.txt"); { "$PB_WORK/venv/bin/python" pairing.py "$1" "$2" "$3" 2> "$R/pairing_$1.err"; echo "exit $?"; } > "$R/pairing_$1.txt" & }
 case $1 in
   a) go relay_quiet 12 4; go relay_busy 12 4; go hold_button 4 2; go relay_long 4 2 ;;
   b) go cut_at_key 9 3; go cut_at_proof 9 3; go power_after 6 3; go many_times 3 3 ;;
@@ -28,3 +29,10 @@ case $1 in
   *) echo "there is no group $1"; exit 1 ;;
 esac
 wait
+# the exit code says whether everything passed
+failed=
+for file in "${files[@]}"; do
+  grep -v '^exit' "$file" | cut -c1-300
+  grep -q '^exit 0$' "$file" || failed+=" $file"
+done
+[ -z "$failed" ] || { echo "FAILED:$failed"; exit 1; }

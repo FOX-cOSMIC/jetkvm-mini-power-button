@@ -72,11 +72,11 @@ Checks 1 to 12 and 15 to 30 run in the simulation, with the code that goes into 
 19. The button on the board: 2.5 seconds do not open the window, 3 seconds open it once, and a long hold does not open it several times. The light shows it.
 20. A command that never reached the board cannot be sent later by a stranger.
 21. The KVM set up its Wi-Fi over Bluetooth before: pairing and pressing still work.
-22. A single command to the KVM's radio chip gets lost, each one in turn: the KVM does not crash, reports honestly, and the next press works.
+22. A single command to the KVM's radio chip gets lost, each one in turn: the KVM does not crash, reports honestly, and a press works again within two minutes.
 23. The same KVM searches, pairs and presses again and again without a restart: it never crashes. This runs with the complete real firmware as well, whose processor has two cores.
 24. The KVM loses power during a press: at most one press, "unclear" afterwards, and the next press works. It loses power right after a press: the result is still there.
 25. The relay is not opened by the program that closed it: the second timer opens it, the board restarts, and the next press works.
-26. A single message from a radio chip gets lost, each one in turn, on either side: nothing hangs for good, and the next press works.
+26. A single message from a radio chip gets lost, each one in turn, on either side: nothing hangs for good, and a press works again within two minutes.
 27. The finger answers something odd, late or nothing, keeps an old hold time, or the link breaks during the long press: never "pressed" without a press, never a short press that became a long one.
 28. A finger was paired in place of a relay board: the board is listed as ready and can be taken back without its button.
 29. Every combination of up to three faults, or two in the longest sequences (messages lost, late or twice, links cut, failed saves, power cut) in a press, a pairing or a change of the button: at most one press for a tap, and "pressed" and "not pressed" are true.

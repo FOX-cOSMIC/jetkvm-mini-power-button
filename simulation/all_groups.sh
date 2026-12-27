@@ -5,8 +5,6 @@ R=${PB_WORK:-$(cd .. && pwd)/.work}/run
 rm -f "$R"/pairing_*.txt "$R"/pairing_*.err "$R"/press_*.txt "$R"/fail_*.log
 for g in a b c d e f g h i j k l m n o p q r s; do ./pairing_groups.sh $g; echo "pairing $g done $(date +%H:%M:%S)"; done
 for g in 1 2 3 4 5 6; do ./press_groups.sh $g; echo "press $g done $(date +%H:%M:%S)"; done
-grep -hv '^exit' "$R"/pairing_*.txt "$R"/press_*.txt | cut -c1-300
-echo
 failed=$(grep -L '^exit 0$' "$R"/pairing_*.txt "$R"/press_*.txt)
 [ -z "$failed" ] || echo "FAILED: $failed"
 # a trial in which the emulator stood still is repeated; too many of them would mean that the emulator tests itself

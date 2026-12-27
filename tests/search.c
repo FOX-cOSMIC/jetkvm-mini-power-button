@@ -416,6 +416,19 @@ static int moment_of(const char *what, int count)
     return moment;
 }
 
+/* Somebody's phone connects and stays. The board ends that, also when NimBLE has told it that there is nobody. */
+static void stranger(void)
+{
+    sim.faulty = true;
+    const bool failed = FAULT("stranger connects", "the board is told that it failed") != 0;
+    sim.faulty = false;
+    (void)sim_run(5000, board_visible);
+    sim_stranger(failed);
+    (void)sim_run(30000, NULL);
+    if (sim_stranger_there()) broken("a stranger stays connected for ever");
+    next_press_works();
+}
+
 /* The KVM forgets a result after ten minutes. A tap at that very moment gets
  * its own answer, and that one stays for its own ten minutes. */
 static void tap_as_a_result_goes(void)
@@ -463,6 +476,7 @@ static const struct scenario { const char *name; void (*play)(void); int paired,
     { "finger: pairing", pair_finger, NOTHING, 3 },
     { "finger: short press", finger_tap, FINGER, 3 },
     { "finger: long press, then a short one", finger_two_taps, FINGER, 3 },
+    { "a stranger connects and stays", stranger, RELAY, 3 },
     { "a press as the last result goes", tap_as_a_result_goes, RELAY, 3 },
     { "a day later", a_day, RELAY, 3 },
 };

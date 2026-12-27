@@ -1,0 +1,19 @@
+#!/bin/bash
+# usage: esp-emu/all.sh; everything with the complete firmware, about an hour (needs setup.sh mini esp-emu)
+# Results: run/real_<scenario>.txt; the log of a failed trial: run/real_fail_<scenario>_<number>.log
+cd "$(dirname "$0")/.." || exit 1
+export PB_WORK=${PB_WORK:-$(cd .. && pwd)/.work}; R=$PB_WORK/run; files=()
+[ -e "$R/real_mini.bin" ] || { echo "run simulation/setup.sh mini esp-emu first"; exit 1; }
+# scenario, trials, trials at the same time; each trial is three emulators or more
+go() { files+=("$R/real_$1.txt"); { "$PB_WORK/venv/bin/python" esp-emu/real.py "$1" "$2" "$3"; echo "exit $?"; } > "$R/real_$1.txt" 2>&1 & }
+go radio_chip_dies 8 2; go radio_chip_late 1 1; go wifi_lost 4 2; go restart_at_press 4 2; go relay_quiet 6 2; wait
+go endurance 4 4; go many_times 8 4; wait
+go finger_random 6 2; go relay_poor 6 2; go take_back 4 2; go cut_at_key 3 1; go cut_at_proof 3 1; wait
+go power_during 4 2; go power_exact 6 2; go kvm_power_cut 6 2; go pair_again 3 1; wait
+# the exit code says whether everything passed
+failed=
+for file in "${files[@]}"; do
+  grep '^[a-z_]*: [0-9]* of \|^   ' "$file" | cut -c1-600
+  grep -q '^exit 0$' "$file" || failed+=" $file"
+done
+[ -z "$failed" ] && echo 'all passed' || { echo "FAILED:$failed"; exit 1; }

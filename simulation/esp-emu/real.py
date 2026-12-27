@@ -266,7 +266,9 @@ class RealMini(RadioChip, Kvm):
         word, _, value = text.partition(' ')
         name, params = {'SEARCH': ('searchPowerButton', {}), 'PAIR': ('pairPowerButton', {'id': value}),
                         'PRESS': ('setATXPowerAction', {'action': value})}[word]
+        self.taps += word == 'PRESS'
         answer = await asyncio.to_thread(self.call, name, **params)
+        self.taps -= word == 'PRESS' and 'error' in answer
         return 'ok' if 'error' not in answer else str(answer['error'].get('data') or answer['error']['message'])
 
     async def view(self):
