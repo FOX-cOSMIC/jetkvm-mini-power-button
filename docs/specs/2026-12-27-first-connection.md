@@ -25,6 +25,7 @@ The owner sets up a relay board or a finger once, in the power panel of the Mini
 - The board has no Wi-Fi and knows no Wake-on-LAN. A Wake-on-LAN packet carries no key, so every device on the same network could press.
 - The second timer that opens the relay has to run before the relay closes. If it has to step in, the board restarts, and that press counts as interrupted.
 - A forced shutdown takes 11 seconds, because some computers want 10.
+- "Load extension" works even if the KVM cannot save it. With a flash that no longer takes anything, the owner still has to reach the button.
 - The KVM empties the list of devices after pairing and when it presses. So a wrong tap cannot replace the button.
 - The KVM keeps the key of the last relay board, also when a finger or another board has taken its place. That board is listed as ready and can be taken back without anybody at its button.
 - The KVM writes "unclear" into its flash before it presses and the result over it afterwards. So a restart in the middle of a press ends in "unclear", and a restart right after it, for example because the computer that switches on disturbs the supply, still shows the result. It is deleted after ten minutes, counted again after a restart.
@@ -32,11 +33,11 @@ The owner sets up a relay board or a finger once, in the power panel of the Mini
 - The KVM counts the presses it accepted and keeps the count in flash together with the result. The panel takes a result for its own only if the count has grown since the tap.
 - Bluetooth has steps without a time limit. A search, a pairing or a press that is not over after 5 minutes restarts the KVM. So does a radio chip that has not answered for a minute, because the KVM would stay off the network. If that chip did not start at all, the KVM tries again after ten minutes.
 - With less than 40 KB of free internal memory the KVM does not switch Bluetooth on and says "not pressed". NimBLE would crash the KVM instead.
-- A finger is asked for its hold time after it was set, and presses only if it is the right one. After the press command only its answers "busy", "battery" and "password needed" count as "did not move"; everything else but "ok" is "unclear". For the long press the KVM keeps the link until the arm must be up again.
+- A finger presses only if it has just said that it will hold for the right time. If the time has to be changed first, the KVM connects anew and asks again, so that a late answer to the change cannot pass for the answer to the press. A finger that does not tell its hold time cannot be paired. After the press command only its answers "busy", "battery" and "password needed" count as "did not move"; everything else but "ok" is "unclear". For the long press the KVM keeps the link until the arm must be up again.
 - Faults in ESP-IDF and in Espressif's driver for the radio chip are fixed with five small patches, see the README.
 - The power button sets its own Bluetooth options before every use. Otherwise the Mini's Wi-Fi setup leaves its own behind, and pairing fails.
 - This firmware switches JetKVM's automatic updates off and warns before an update by hand, because an update would remove the button.
-- The panel keeps a tap in mind also while the connection is gone, the panel closed or the page loaded again. So the result of an earlier press never passes for the answer to a tap that got lost.
+- The panel keeps a tap in mind also while the connection is gone, the panel closed or the page loaded again. A page that has not heard from the KVM for five seconds asks it for the number of presses before it sends a tap. So the result of an earlier press, also by somebody else, does not pass for the answer to a tap that got lost.
 - The Power button in the panel reacts to a finger and to a mouse, not to a keyboard. A second way to press could press twice.
 - The panel sends a press only while the finger is on the button, locks the button from the tap to the result, and never repeats a tap by itself.
 

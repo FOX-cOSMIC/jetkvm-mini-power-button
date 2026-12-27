@@ -175,8 +175,9 @@ bool jetkvm_power_button_shown(void) { return s_shown; }
 
 const char *jetkvm_power_button_show(bool shown)
 {
-    if (save("shown", &shown, sizeof(shown)) != ESP_OK) return "Saving failed";
     s_shown = shown;
+    /* With a flash that takes nothing any more, the owner still has to reach the button. */
+    if (save("shown", &shown, sizeof(shown)) != ESP_OK) ESP_LOGW(TAG, "a restart will forget whether the panel is loaded");
     return NULL;
 }
 
@@ -244,10 +245,11 @@ static const char *pair_chosen(const pb_target_t *target)
     pb_client_pair(target, &RADIO, DEADLINE_MS, &report);
     log_result("pair", &report);
     if (report.result == PB_RESULT_REFUSED) {
-        /* The board does not have this key, so nobody may be told that it is ready. */
+        /* The board does not have this key, so nobody may be told that it is ready, not after a restart either. */
         lock();
         if (target->kind == PB_TARGET_RELAY) s_has_pending = false;
         unlock();
+        if (target->kind == PB_TARGET_RELAY) (void)save_target("pending", &(pb_target_t){ 0 });
         return refusal(target, &report, "hold-button");
     }
     if (report.result != PB_RESULT_DONE) return "not-reached";

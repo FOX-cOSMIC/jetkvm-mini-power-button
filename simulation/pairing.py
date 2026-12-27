@@ -41,6 +41,8 @@ class Bot:
     to_hold = OK         # its answer to a new hold time
     after = 0.1          # s until it answers
     keeps_hold = False   # says ok to the next hold time and keeps the old one
+    tells_hold = True    # its state has the hold time
+    echo = None          # s after which it says "ok" to a new hold time once more
     talks_twice = False  # sends its state twice
     lets_go = False      # the arm goes up when the connection ends
     hang_ups = 0         # so often it ends the connection while the KVM looks for its service
@@ -98,11 +100,14 @@ class Bot:
         if self.password:
             return b'\x07'
         if value[:2] == b'\x57\x02':
-            return bytes([1, self.battery, 66, 100, 0, 0, 0, 161, 0, 0x10 if self.switch_mode else 0, self.hold, 0, 0])
+            state = bytes([1, self.battery, 66, 100, 0, 0, 0, 161, 0, 0x10 if self.switch_mode else 0, self.hold, 0, 0])
+            return state if self.tells_hold else state[:10]
         if value[:3] == b'\x57\x03\x64':
             self.switch_mode = value[3] != 0
         elif value[:3] == b'\x57\x0f\x08':
             self.hold, self.keeps_hold = self.hold if self.keeps_hold else value[3], False
+            if self.echo:
+                asyncio.get_running_loop().call_later(self.echo, lambda: asyncio.ensure_future(self.answer(self.OK, 1)))
             return self.to_hold
         elif value[:2] == b'\x57\x01':
             if self.busy():
@@ -954,7 +959,9 @@ ODD = {
     'gives no answer': (dict(says=None), 'unclear', [SHORT]),
     'takes 2.5 s for every answer': (dict(after=2.5), 'pressed', [SHORT]),
     'takes 4 s for every answer': (dict(after=4), 'not-pressed', []),
-    'refuses the hold time': (dict(to_hold=b'\x05\xff\x00'), 'finger-refused', []),
+    'refuses the hold time': (dict(hold=11, to_hold=b'\x05\xff\x00'), 'finger-refused', []),
+    'does not tell its hold time': (dict(hold=11, tells_hold=False), 'not-pressed', []),
+    'says yes to the hold time twice, the second time late': (dict(hold=11, echo=1.5), 'pressed', [SHORT]),
     'keeps the old hold time once': (dict(hold=11, keeps_hold=True), 'pressed', [SHORT]),
     'says its state twice': (dict(talks_twice=True), 'pressed', [SHORT]),
     'hangs up once': (dict(hang_ups=1), 'pressed', [SHORT]),
@@ -990,7 +997,7 @@ async def finger_odd(w):
         expect('presses', done, lengths)
     if wanted == 'pressed':
         expect('hold time left behind', bot.hold, 0)
-    bot.lets_go, bot.hang_ups, bot.to_hold, bot.after = False, 0, bot.OK, 0.1
+    bot.lets_go, bot.hang_ups, bot.to_hold, bot.after, bot.tells_hold = False, 0, bot.OK, 0.1, True
     expect('next press', await kvm.press(), 'pressed')
     expect('its length', (await w.lengths())[0][len(done):], [SHORT])
     return w.note

@@ -373,6 +373,43 @@ for (const [when, ms] of [
   check(`lost command, reloaded ${when}: Power is free again`, await power.isEnabled());
 }
 
+// A laptop slept with the panel open, and somebody pressed from a phone
+await open(OLD);
+await appears(text("power_button_pressed"));
+await set("net.lose", "all");
+await wait(8000);
+await set("mini.presses", 5);
+await tap();
+await wait(12000);
+check("an old view, no connection: not pressed", await seen("power_button_not_pressed"));
+await set("net.lose", "");
+await wait(35000);
+check("the press of somebody else is not taken for it", await seen("power_button_not_pressed"));
+await set("net.lose", "answers");
+await wait(8000);
+await set("net.lose", "");
+await tap();
+await wait(35000); // the question from before is given up only then
+check("an old view, but a connection: pressed once", (await presses()) === 6);
+check("an old view, but a connection: confirmed", await seen("power_button_pressed"));
+
+// The KVM keeps a result for ten minutes, but counts anew when it restarts, so it may keep it longer than the page
+await open(OLD);
+await appears(text("power_button_pressed"));
+await set("net.lose", "commands");
+await tap();
+await set("net.lose", "");
+await wait(12000);
+check("a tap is lost: not pressed", await seen("power_button_not_pressed"));
+await wait(300_000);
+check("five minutes later: still not pressed", await seen("power_button_not_pressed"));
+await wait(300_000);
+check("ten minutes later: nothing", !(await seen("power_button_not_pressed")));
+check("and not the result of the press before", !(await seen("power_button_pressed")));
+await tap();
+await wait(5000);
+check("the next tap: its own result", await seen("power_button_pressed"));
+
 // Without a connection the menu entry goes away, and the open panel with it
 for (const [when, ms] of [
   ["while it waits", 3000],

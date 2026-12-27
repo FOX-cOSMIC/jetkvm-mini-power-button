@@ -47,11 +47,12 @@ async def emulator_stopped(chips):
     its clock tick has stopped, and it sleeps, or waits for its own software
     interrupt, or the emulator's serial Bluetooth driver, which no real board
     has, is caught in a list, or its log shows that the tick stood still before.
+    Or the emulator's serial port keeps a command of the test to itself.
     Everything else counts as our bug."""
     hung = {chip.name: where for chip in chips if (where := await chip.frozen())}
     def harmless(tick, calls):
         return tick == 'stopped' and (
-            calls[0] in ('esp_cpu_wait_for_intr', 'vPortYield', 'crosscore_int_ll_get_state', Chip.LOG) or
+            calls[0] in ('esp_cpu_wait_for_intr', 'vPortYield', 'crosscore_int_ll_get_state', Chip.LOG, Chip.SERIAL) or
             calls[0] == 'vListInsert' and 'hci_uart_rx_task' in calls)
     return bool(hung) and all(harmless(*where) for where in hung.values()), hung or ''
 
@@ -252,6 +253,7 @@ class Chip:
         self.silent = asyncio.Event()  # the console has said its last word
 
     LOG = 'two lines with the same time'
+    SERIAL = 'a command stuck in the serial port'
 
     def stood_still(self):
         """Whether the clock tick stopped for seconds while the chip's timers went on, which happens in the emulator
@@ -271,14 +273,29 @@ class Chip:
         """None, or where the emulated chip hangs when its clock tick has stopped."""
         if self.stood_still():
             return 'stopped', [self.LOG]
-        if self.process is None or self.process.returncode is not None or time.monotonic() - self.beat < 3.5:
+        if self.process is None or self.process.returncode is not None:
             return None
+        if time.monotonic() - self.beat < 3.5:
+            return ('stopped', [self.SERIAL]) if await self.command_stuck() else None
         first = re.search(r'TICK (\d+)', await self.ask_gdb('printf "TICK %u\\n", (unsigned)xTickCount'))
         await asyncio.sleep(1.5)
         text = await self.ask_gdb('printf "TICK %u\\n", (unsigned)xTickCount', 'bt 12')
         second = re.search(r'TICK (\d+)', text)
         calls = re.findall(r'(?:in |#0 +)(\w+) \(', text) or [text[-200:]]
         return ('stopped' if first and second and first[1] == second[1] else 'runs'), calls
+
+    async def command_stuck(self):
+        """Whether a command lies in the emulator's serial port, the interrupt that announces it is
+        switched on, and it does not come. That happens in about two of a thousand starts."""
+        for wait in (0.5, 0):
+            text = await self.ask_gdb('printf "PORT %u %u %u\\n", *(unsigned *)0x6000001c & 0x3ff, '
+                                      '*(unsigned *)0x60000004 & 0x101, *(unsigned *)0x6000000c & 0x100')
+            port = re.search(r'PORT (\d+) (\d+) (\d+)', text)
+            waiting, announced, wanted = map(int, port.groups()) if port else (0, 0, 0)
+            if not waiting or announced or not wanted:
+                return False
+            await asyncio.sleep(wait)
+        return True
 
     async def gdb(self, *commands):
         return await asyncio.create_subprocess_exec(

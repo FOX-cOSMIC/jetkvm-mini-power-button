@@ -43,7 +43,35 @@ diff --git a/managed_components/espressif__esp_hosted/host/drivers/rpc/core/rpc_
  
  
  /* Open serial interface
-@@ -285,20 +286,12 @@
+@@ -231,6 +232,13 @@
+ 
+ 	/* 7. Pack in protobuf and send the request */
+ 	rpc__pack(&req, tx_data);
++
++	/* 8. Free what only the request needed. Once it is sent, the response may
++	 * come at any moment, and the task that waits for it frees app_req
++	 **/
++	H_FREE_PTR_WITH_FUNC(app_req->app_free_buff_func, app_req->app_free_buff_hdl);
++	RPC_FREE_BUFFS();
++
+ 	ESP_LOGD(TAG, "sending rpc req[%u]",req.msg_id);
+ 	if (transport_pserial_send(tx_data, tx_len)) {
+ 		ESP_LOGE(TAG, "Send RPC req[0x%x] failed",req.msg_id);
+@@ -240,13 +248,8 @@
+ 
+ 	ESP_LOGD(TAG, "Sent RPC_Req[0x%x]",req.msg_id);
+ 
+-
+-	/* 8. Free hook for application */
+-	H_FREE_PTR_WITH_FUNC(app_req->app_free_buff_func, app_req->app_free_buff_hdl);
+-
+ 	/* 9. Cleanup */
+ 	HOSTED_FREE(tx_data);
+-	RPC_FREE_BUFFS();
+ 	return SUCCESS;
+ fail_req0:
+ 	failure_status = RPC_ERR_MEMORY_FAILURE;
+@@ -285,21 +288,20 @@
  
  		app_resp->msg_type = RPC_TYPE__Resp;
  		app_resp->msg_id = (app_req->msg_id - RPC_ID__Req_Base + RPC_ID__Resp_Base);
@@ -54,7 +82,12 @@ diff --git a/managed_components/espressif__esp_hosted/host/drivers/rpc/core/rpc_
 -		esp_queue_elem_t elem = {0};
 -		elem.buf = app_resp;
 -		elem.buf_len = sizeof(ctrl_cmd_t);
--
++		/* Clean up first: the task that waits frees app_req as soon as
++		 * it has the response */
++		H_FREE_PTR_WITH_FUNC(app_req->app_free_buff_func, app_req->app_free_buff_hdl);
++		HOSTED_FREE(tx_data);
++		RPC_FREE_BUFFS();
+ 
 -		if (g_h.funcs->_h_queue_item(rpc_rx_q, &elem, HOSTED_BLOCK_MAX)) {
 -			ESP_LOGE(TAG, "RPC Q put fail");
 -		} else if (CALLBACK_AVAILABLE == is_sync_resp_sem_available(app_resp->uid)) {
@@ -66,9 +99,11 @@ diff --git a/managed_components/espressif__esp_hosted/host/drivers/rpc/core/rpc_
 +			ESP_LOGE(TAG, "nobody waits for failed message uid %ld", app_resp->uid);
 +			HOSTED_FREE(app_resp);
  		}
++		return FAILURE;
  	}
  
-@@ -340,7 +333,6 @@
+ fail_req2:
+@@ -340,7 +342,6 @@
  /* Process RPC msg (response or event) received from ESP32 */
  static int process_rpc_rx_msg(Rpc * proto_msg, rpc_rx_ind_t rpc_rx_func)
  {
@@ -76,7 +111,7 @@ diff --git a/managed_components/espressif__esp_hosted/host/drivers/rpc/core/rpc_
  	ctrl_cmd_t *app_resp = NULL;
  	ctrl_cmd_t *app_event = NULL;
  
-@@ -411,8 +403,8 @@
+@@ -411,8 +412,8 @@
  
  			/* as RPC async response callback function is
  			 * NOT available/registered, treat this response as
@@ -87,7 +122,7 @@ diff --git a/managed_components/espressif__esp_hosted/host/drivers/rpc/core/rpc_
  			 **/
  
  
-@@ -420,17 +412,11 @@
+@@ -420,17 +421,11 @@
  			 * app_resp in case of async callbacks NOT provided
  			 * to free memory, please refer CLEANUP_APP_MSG macro
  			 **/
@@ -108,7 +143,7 @@ diff --git a/managed_components/espressif__esp_hosted/host/drivers/rpc/core/rpc_
  		}
  
  	} else {
-@@ -466,13 +452,6 @@
+@@ -466,13 +461,6 @@
  		return;
  	}
  
@@ -122,7 +157,7 @@ diff --git a/managed_components/espressif__esp_hosted/host/drivers/rpc/core/rpc_
  	/* Infinite loop to process incoming msg on serial interface */
  	while (1) {
  		uint8_t *buf = NULL;
-@@ -618,12 +597,11 @@
+@@ -618,12 +606,11 @@
  /* This function will be only invoked in synchrounous rpc response path,
   * i.e. if rpc response callbcak is not available i.e. NULL
   * This function is called after sending synchrounous rpc request to wait
@@ -137,7 +172,7 @@ diff --git a/managed_components/espressif__esp_hosted/host/drivers/rpc/core/rpc_
  	int ret = 0;
  
  	/* Any problems in response, return NULL */
-@@ -634,7 +612,7 @@
+@@ -634,7 +621,7 @@
  
  
  	/* Wait for response */
@@ -146,7 +181,7 @@ diff --git a/managed_components/espressif__esp_hosted/host/drivers/rpc/core/rpc_
  	if (ret) {
  		if ((ret == RET_FAIL_TIMEOUT) || (errno == ETIMEDOUT))
  			ESP_LOGW(TAG, "Timeout waiting for Resp for [0x%x](%s)", app_req->msg_id, rpc_id_name(app_req->msg_id));
-@@ -643,24 +621,8 @@
+@@ -643,24 +630,8 @@
  		return NULL;
  	}
  
@@ -173,7 +208,7 @@ diff --git a/managed_components/espressif__esp_hosted/host/drivers/rpc/core/rpc_
  }
  
  static int clear_async_resp_callback(async_rsp_t *async_rsp_item)
-@@ -713,23 +675,25 @@
+@@ -713,23 +684,25 @@
  }
  
  
@@ -210,7 +245,7 @@ diff --git a/managed_components/espressif__esp_hosted/host/drivers/rpc/core/rpc_
  }
  
  
-@@ -800,14 +764,18 @@
+@@ -800,14 +773,18 @@
  		app_req->rx_sem = g_h.funcs->_h_create_semaphore(1);
  		g_h.funcs->_h_get_semaphore(app_req->rx_sem, 0);
  
@@ -229,7 +264,7 @@ diff --git a/managed_components/espressif__esp_hosted/host/drivers/rpc/core/rpc_
  		ESP_LOGE(TAG, "Symc sem not registered: out of buffer space");
  		return CALLBACK_NOT_REGISTERED;
  	} else {
-@@ -817,7 +785,7 @@
+@@ -817,7 +794,7 @@
  	}
  }
  
@@ -238,7 +273,7 @@ diff --git a/managed_components/espressif__esp_hosted/host/drivers/rpc/core/rpc_
  {
  	int timeout_sec = 0;
  	int exp_resp_msg_id = 0;
-@@ -841,14 +809,22 @@
+@@ -841,14 +818,22 @@
  			app_req->msg_id, timeout_sec);
  	for (i = 0; i < MAX_SYNC_RPC_TRANSACTIONS; i++) {
  		if (sync_rsp_table[i].uid == app_req->uid) {
@@ -267,7 +302,7 @@ diff --git a/managed_components/espressif__esp_hosted/host/drivers/rpc/core/rpc_
  		}
  	}
  	ESP_LOGW(TAG, "Not able to map new request to resp id");
-@@ -875,18 +851,6 @@
+@@ -875,18 +860,6 @@
  	return CALLBACK_NOT_REGISTERED;
  }
  
@@ -286,7 +321,7 @@ diff --git a/managed_components/espressif__esp_hosted/host/drivers/rpc/core/rpc_
  /* Set rpc event callback
   * `rpc_evt_cb_table` will be updated with NULL by default
   * when user sets event callback, user provided function pointer
-@@ -993,11 +957,13 @@
+@@ -993,11 +966,13 @@
  	}
  
  
@@ -300,7 +335,7 @@ diff --git a/managed_components/espressif__esp_hosted/host/drivers/rpc/core/rpc_
  
  	ESP_LOGD(TAG, "app_req msgid[0x%x] with uid %" PRIu32, app_req->msg_id, app_req->uid);
  	if (!app_req->rpc_rsp_cb) {
-@@ -1054,6 +1020,7 @@
+@@ -1054,6 +1029,7 @@
  			g_h.funcs->_h_get_semaphore(sync_rsp_table[i].sem, 0);
  			g_h.funcs->_h_destroy_semaphore(sync_rsp_table[i].sem);
  		}
@@ -308,11 +343,10 @@ diff --git a/managed_components/espressif__esp_hosted/host/drivers/rpc/core/rpc_
  		sync_rsp_table[i].uid = 0;
  		sync_rsp_table[i].sem = NULL;
  	}
-@@ -1070,19 +1037,6 @@
- 		return ret;
+@@ -1071,19 +1047,6 @@
  
  	set_rpc_lib_state(RPC_LIB_STATE_INACTIVE);
--
+ 
 -	/* Drain rpc_rx_q before destroying to prevent buffer leaks */
 -	if (rpc_rx_q) {
 -		esp_queue_elem_t elem;
@@ -325,10 +359,11 @@ diff --git a/managed_components/espressif__esp_hosted/host/drivers/rpc/core/rpc_
 -		g_h.funcs->_h_destroy_queue(rpc_rx_q);
 -		rpc_rx_q = NULL;
 -	}
- 
+-
  	/* Drain rpc_tx_q before destroying to prevent buffer leaks */
  	if (rpc_tx_q) {
-@@ -1124,6 +1078,13 @@
+ 		void *buf_ptr;
+@@ -1124,6 +1087,13 @@
  {
  	int ret = SUCCESS;
  
@@ -342,7 +377,7 @@ diff --git a/managed_components/espressif__esp_hosted/host/drivers/rpc/core/rpc_
  	/* semaphore init */
  	rpc_tx_sem = g_h.funcs->_h_create_semaphore(MAX_SYNC_RPC_TRANSACTIONS +
  			MAX_ASYNC_RPC_TRANSACTIONS);
-@@ -1141,12 +1102,9 @@
+@@ -1141,12 +1111,9 @@
  		goto free_bufs;
  	}
  

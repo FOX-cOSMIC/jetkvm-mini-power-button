@@ -40,7 +40,8 @@ const mini = {
   extension: "atx-power",
   ...(JSON.parse(page.get("mini") ?? "{}") as object),
 };
-/* delay: every answer comes that late. lose: "commands" never reach the Mini, "answers" never reach the page. */
+/* delay: every answer comes that late. lose: "commands" never reach the Mini, "answers" never reach the page,
+   "all": nothing gets through. */
 const net = { delay: 5, lose: "" };
 const next = { press: "pressed", setup: "paired", search: "found" };
 const sent: string[] = [];
@@ -100,7 +101,7 @@ function connect() {
       const { id, method, params = {} } = JSON.parse(text);
       const isCommand = !method.startsWith("get");
       if (isCommand) sent.push(params.action ?? params.id ?? method);
-      if (isCommand && net.lose === "commands") return;
+      if (net.lose === "all" || (isCommand && net.lose === "commands")) return;
       let reply: object;
       try {
         reply = { result: answer(method, params) };

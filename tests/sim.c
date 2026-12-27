@@ -1047,18 +1047,20 @@ static int finger_does(struct question *q)
         "it is busy", "!it says that its battery is empty", "it says \"failed\" and does nothing",
         "it says \"failed\" and does it", "it does it and says nothing", "it does nothing and says nothing",
         "its answer comes twice", "its answer comes 4 s late", "another part sends \"busy\" first",
-        "!connection gone a second later",
+        "!connection gone a second later", "its answer comes again 2 s later",
         "it says yes and does nothing", /* not for the press: the KVM could never find out */
+        "it does not say how long it holds",
     };
     const int f = fault(press ? "finger is told to press" : state ? "finger is asked for its state" : "finger is told how long",
-                        FAULTS, press ? 10 : 11);
+                        FAULTS, press ? 11 : state ? 13 : 12);
     struct note note = { .link = q->link, .handle = NOTIFY_HANDLE, .om = { .len = 3, .data = { OK, 0xFF, 0 } } };
     if (sim.now < w.finger_busy_until || f == 1) note.om.data[0] = BUSY;
     else if (f == 2) note.om.data[0] = LOW_BATTERY;
     else if (f == 3 || f == 4) note.om.data[0] = FAILED;
-    const bool does = note.om.data[0] == OK ? f != 6 && f != 11 : f == 4;
+    const bool does = note.om.data[0] == OK ? f != 6 && f != 12 : f == 4;
     if (does && state) {
         note.om = (struct os_mbuf){ .len = 13, .data = { OK, 87, 66, 100, 0, 0, 0, 161, 0, 0, (uint8_t)sim.finger_hold } };
+        if (f == 13) note.om.len = 10;
     }
     if (does && hold) sim.finger_hold = m[3];
     if (does && press) {
@@ -1077,7 +1079,7 @@ static int finger_does(struct question *q)
     }
     struct note *mine = keep(&note, sizeof(note));
     (void)later(f == 8 ? 4000 : WAY_MS + 60, KVM, note_arrives, mine);
-    if (f == 7) (void)later(WAY_MS + 70, KVM, note_arrives, mine);
+    if (f == 7 || f == 11) (void)later(WAY_MS + (f == 7 ? 70 : 2060), KVM, note_arrives, mine);
     return 0;
 }
 

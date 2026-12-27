@@ -38,7 +38,7 @@ A SwitchBot Bot in reach can be paired by any KVM, and its address is the only t
 
 ## Build
 
-You need git, CMake, Ninja, Python 3.11 or newer and Node.js 22, and about 15 GB of space. The simulations, not the programs for the real devices, also need the libraries of QEMU, which the script does not install:
+You need git, CMake, Ninja, Python 3.11 or newer and Node.js 22, and about 15 GB of space. A fresh Debian or Ubuntu also needs `apt install python3-venv curl build-essential patch rsync libusb-1.0-0`. The simulations, not the programs for the real devices, also need the libraries of QEMU, which the script does not install:
 
 - Debian, Ubuntu: `apt install libgcrypt20 libglib2.0-0 libpixman-1-0 libsdl2-2.0-0 libslirp0`
 - Mac: `brew install libgcrypt glib pixman sdl2 libslirp`
@@ -68,7 +68,7 @@ Flash the Mini as JetKVM describes it, from `.work/mini/build-wifi`.
 5. The KVM asks until the board says "done". It tries for up to 40 seconds, for a long press 51, and restarts Bluetooth if that hangs.
 6. The result is "pressed", "not pressed", "unclear" or "refused".
 
-A SwitchBot Bot knows no press numbers. If its answer gets lost after the press, the KVM reports "unclear" and repeats nothing. "Pressed" means here that the Bot has accepted the press and, for the long one, that the link held until the end. Nobody can tell whether its arm really hit the button: watch the power light.
+A SwitchBot Bot knows no press numbers. Before every press, the KVM asks the Bot for its hold time. If that is not the right one, the KVM sets it, connects again and asks once more. If the Bot's answer to the press gets lost, the KVM reports "unclear" and repeats nothing. "Pressed" means here that the Bot has accepted the press and, for the long one, that the link held until the end. Nobody can tell whether its arm really hit the button: watch the power light.
 
 If the KVM itself restarts during a press, it reports "unclear" afterwards. A result it already had is still there after a restart. The panel shows a result for ten minutes, counted again after a restart.
 

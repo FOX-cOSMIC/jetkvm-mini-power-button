@@ -256,6 +256,11 @@ static const char *pair(const char *id, bool hold)
         if (ask_kvm(find, NULL) == NULL && listed(id, "ready") && sim.device[KVM].life == life) {
             broken("the list calls a board ready that has just refused");
         }
+        if (!sim.grave && sim.wrong[0] == '\0') { /* else the KVM may not have saved the refusal */
+            (void)wait_for("\"phase\":\"idle\"", PATIENCE_MS);
+            sim_unplug();
+            if (ask_kvm(find, NULL) == NULL && listed(id, "ready")) broken("after a restart the list calls a board ready that refused");
+        }
         sim.faulty = faulty;
     }
     if (sim.presses > 0) broken("pairing presses");
@@ -429,6 +434,18 @@ static void stranger(void)
     next_press_works();
 }
 
+/* "Load extension" in the menu. A flash that takes nothing must not keep the owner from his button. */
+static const char *load_panel(const char *unused) { (void)unused; return jetkvm_power_button_show(true); }
+static void panel_is_loaded(void)
+{
+    sim.faulty = true;
+    const char *error = ask_kvm(load_panel, NULL);
+    if (error != NULL) broken("the panel cannot be opened: %s", error);
+    if (call.over && !jetkvm_power_button_shown()) broken("the panel is not there after it was loaded");
+    calm();
+    next_press_works();
+}
+
 /* The KVM forgets a result after ten minutes. A tap at that very moment gets
  * its own answer, and that one stays for its own ten minutes. */
 static void tap_as_a_result_goes(void)
@@ -476,6 +493,7 @@ static const struct scenario { const char *name; void (*play)(void); int paired,
     { "finger: pairing", pair_finger, NOTHING, 3 },
     { "finger: short press", finger_tap, FINGER, 3 },
     { "finger: long press, then a short one", finger_two_taps, FINGER, 3 },
+    { "the panel is loaded", panel_is_loaded, RELAY, 3 },
     { "a stranger connects and stays", stranger, RELAY, 3 },
     { "a press as the last result goes", tap_as_a_result_goes, RELAY, 3 },
     { "a day later", a_day, RELAY, 3 },

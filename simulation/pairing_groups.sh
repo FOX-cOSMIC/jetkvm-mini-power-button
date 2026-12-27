@@ -16,7 +16,7 @@ case $1 in
   h) go relay_poor 10 5; go pair_again 6 3; go slow_introduction 4 2 ;;
   i) go board_radio_hangs 5 2; go board_radio_silent 5 2; go kvm_radio_hangs 4 2; go radio_off 4 2; go nothing_there 3 3; go time_limits 2 2 ;;
   j) go kvm_radio_silent 4 4; go window_end_hangs 6 4; go after_wifi_setup 4 2 ;;
-  k) go kvm_power_cut 12 4; go finger_odd 15 5; go take_back 4 2; go double_tap 2 1 ;;
+  k) go kvm_power_cut 12 4; go finger_odd 17 5; go take_back 4 2; go double_tap 2 1 ;;
   l) go power_at_storage 7 4; go little_memory 10 4; go ends_not_reported 4 2 ;;
   # every packet between a program and its radio chip in turn; a few more trials than there are packets
   m) go command_lost 42 9 ;;

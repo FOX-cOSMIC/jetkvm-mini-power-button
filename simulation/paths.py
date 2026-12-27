@@ -6,6 +6,7 @@ import sys
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = os.environ.get('PB_WORK', f'{REPO}/.work')
 RUN = f'{WORK}/run'
+os.environ['PB_WORK'] = WORK  # for the shell scripts
 
 
 def tool(pattern):

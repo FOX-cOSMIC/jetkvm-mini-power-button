@@ -21,6 +21,11 @@ assert added.index("sync_rsp_table[i].resp = app_resp;") < added.index("_h_post_
 assert "late response" in added
 # A request that could not be sent wakes the task that sent it.
 assert "app_resp->uid = app_req->uid;" in added
+# Whoever waits frees the request, so nobody else touches it once an answer may come.
+sent = added.index("Once it is sent, the response may")
+assert added.index("RPC_FREE_BUFFS();", sent) < added.index("Clean up first: the task that waits frees app_req")
+failed = added[added.index("Clean up first: the task that waits frees app_req"):]
+assert "app_req" not in failed[failed.index("if (deliver_sync_resp(app_resp)) {"):failed.index("return FAILURE;")]
 # Two tasks never get the same number: counting happens with the lock held.
 count = patch_text.rindex(" \tuid++;", 0, patch_text.index(" \tapp_req->uid = uid;"))
 assert "_h_lock_mutex(sync_rsp_mutex" in patch_text[:count].splitlines()[-1]

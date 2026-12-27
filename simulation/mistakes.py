@@ -70,12 +70,15 @@ def shell(command, **kwargs):
 
 
 def build(names):
+    if not os.path.exists(f'{WORK}/idf'):
+        sys.exit(f'ESP-IDF is missing in {WORK}: run simulation/setup.sh first')
     # same layout as the repository; the build folders stay, so that only the first build is slow
     for folder in ('firmware', 'simulation/kvm-sim'):
         os.makedirs(f'{NEG}/{folder}', exist_ok=True)
         subprocess.run(['rsync', '-a', '--delete', '--exclude', 'build-sim', f'{REPO}/{folder}/', f'{NEG}/{folder}/'], check=True)
     for path in (BOARD, CLIENT, BUTTON):
         os.utime(f'{NEG}/firmware/{path}')  # rsync gave them their old time: what an earlier run compiled would stay
+    failed = 0
     for name in names:
         program, path, changes, *_ = MISTAKES[name]
         if os.path.exists(f'{image(name)}.bin'):
@@ -88,12 +91,14 @@ def build(names):
         with open(f'{NEG}/firmware/{path}', 'w') as file:
             file.write(wrong)
         app = {'kvm': 'simulation/kvm-sim', 'board': 'firmware/relay-board'}[program]
-        done = shell(f'. {REPO}/simulation/env.sh; cd {NEG}/{app} && idf.py -B build-sim -D SDKCONFIG=build-sim/sdkconfig '
+        done = shell(f'. {REPO}/simulation/env.sh && cd {NEG}/{app} && idf.py -B build-sim -D SDKCONFIG=build-sim/sdkconfig '
                      f'-D SDKCONFIG_DEFAULTS=sdkconfig.sim -D IDF_TARGET=esp32c3 build > {image(name)}.log 2>&1 && '
                      f'cd build-sim && cp pb_*.elf {image(name)}.elf && esptool --chip esp32c3 merge-bin -o {image(name)}.bin --pad-to-size 4MB @flash_args > /dev/null')
         with open(f'{NEG}/firmware/{path}', 'w') as file:
             file.write(right)
+        failed += done.returncode != 0
         print(name, 'built' if done.returncode == 0 else f'NOT built, see {image(name)}.log', flush=True)
+    sys.exit(1 if failed else 0)
 
 
 def one(name):

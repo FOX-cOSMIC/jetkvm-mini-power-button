@@ -8,6 +8,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Debian 12 does not have it yet. */
+static inline size_t fake_strlcpy(char *to, const char *from, size_t size)
+{
+    const size_t length = strlen(from), part = length < size ? length : size - 1;
+    if (size > 0) { memcpy(to, from, part); to[part] = '\0'; }
+    return length;
+}
+#undef strlcpy
+#define strlcpy fake_strlcpy
+
 /* ---- Errors and logs ---- */
 typedef int esp_err_t;
 enum { ESP_OK = 0, ESP_FAIL = -1, ESP_ERR_NO_MEM = 0x101, ESP_ERR_INVALID_STATE = 0x103,

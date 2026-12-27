@@ -137,7 +137,8 @@ class RadioChip:
             await asyncio.sleep(0.3)  # what the pins did until now is still on its way here
             self.radio.power_off(self.controller)
             self.on = False
-            for one in self.processes:
+            # the Mini before its radio chip: it would wait in the middle of a question to a chip that is off
+            for one in reversed(self.processes):
                 await one.tell('en low')
 
     async def power_on(self, port):
@@ -182,7 +183,7 @@ class RealBoard(RadioChip, Chip):
             self.lines.put_nowait((match[1], match[2].split(), time.monotonic()))
 
     def hold(self, seconds=3.3):
-        """By the chip's own clock, which falls behind when this Mac is busy."""
+        """By the chip's own clock, which falls behind when this computer is busy."""
         start = self.pins.now
         end = start + int(seconds * 1e9)
         self.pins.drive(BUTTON, False, start)

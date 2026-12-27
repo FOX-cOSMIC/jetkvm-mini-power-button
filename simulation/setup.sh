@@ -9,6 +9,7 @@ set -e
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || { echo "Python 3.11 or newer is needed"; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd); repo=$(dirname "$here")
 export PB_WORK=${PB_WORK:-$repo/.work}
+unset IDF_PATH IDF_PYTHON_ENV_PATH # of another ESP-IDF that is active in this terminal
 mkdir -p "$PB_WORK/run"; cd "$PB_WORK"
 wants() { case " $wanted " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 wanted="$*"
@@ -58,11 +59,16 @@ venv/bin/python -m pip install -q bumble==0.0.236 esp-idf-nvs-partition-gen
 "$here/build.sh" sim
 
 if wants mini; then
+  changes=$(cat "$repo"/jetkvm-mini/power-button.patch "$repo"/jetkvm-mini/patches/*.patch | shasum -a 256 | cut -c 1-16)
+  if [ -e mini ] && [ "$(cat mini.changes 2> /dev/null)" != "$changes" ]; then
+    echo "$PB_WORK/mini has older changes to JetKVM's firmware. Delete that folder and start again."; exit 1
+  fi
   if [ ! -e mini ]; then
     rm -rf mini.new
     git clone https://github.com/jetkvm/mini.git mini.new
     git -C mini.new checkout -q ccd40e0ede51eab755323f1fa23f27ce763f80f3
     "$repo/jetkvm-mini/apply.sh" mini.new
+    echo "$changes" > mini.changes
     mv mini.new mini
   fi
   "$here/build.sh" board mini

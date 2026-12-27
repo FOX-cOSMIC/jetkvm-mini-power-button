@@ -383,11 +383,11 @@ static int open_bot(void)
 #define BOT_OK 0x01
 #define BOT_BUSY 0x03 /* it did not move */
 #define BOT_ANSWER_MS 3000
-#define BOT_STATE_LENGTH 10 /* at least; its other answers are shorter */
+#define BOT_STATE_LENGTH 11 /* at least; its other answers are shorter */
 
 typedef struct {
     bool press_mode;
-    int hold_s; /* -1: an older finger does not say */
+    uint8_t hold_s;
 } bot_state_t;
 
 /* Asks for battery, mode and hold time; moves nothing. */
@@ -399,7 +399,7 @@ static int bot_state(uint8_t *answer, bot_state_t *state, pb_report_t *report)
     if (s_answer_length < BOT_STATE_LENGTH) return BLE_HS_EBADDATA;
     report->battery = (int8_t)(s_answer[1] & 0x7F);
     state->press_mode = (s_answer[9] & 0xF0) == 0;
-    state->hold_s = s_answer_length > 10 ? s_answer[10] : -1;
+    state->hold_s = s_answer[10];
     return 0;
 }
 
@@ -437,11 +437,7 @@ static outcome_t press_bot(job_t *job, pb_report_t *report)
     uint8_t answer = 0;
     bot_state_t state = { 0 };
     int rc = open_bot();
-    /* Before every press, and read back: a hold time left over from a forced
-     * shutdown would turn a normal "on" into "on and off again". */
-    if (rc == 0) rc = bot_set_hold(hold_s, &answer);
-    if (bot_refused(rc, answer, report)) return STEP_FINAL;
-    if (rc == 0 && answer == BOT_OK) rc = bot_state(&answer, &state, report);
+    if (rc == 0) rc = bot_state(&answer, &state, report);
     if (bot_refused(rc, answer, report)) return STEP_FINAL;
     if (rc == 0 && answer == BOT_OK) {
         if (!state.press_mode) {
@@ -450,10 +446,17 @@ static outcome_t press_bot(job_t *job, pb_report_t *report)
             report->last_error = PB_BOT_WRONG_MODE;
             return STEP_FINAL;
         }
-        if (state.hold_s >= 0 && state.hold_s != hold_s) rc = BLE_HS_EBADDATA;
-    }
-    if (rc == 0 && answer == BOT_OK) {
-        /* A second answer to the question before must not pass for the answer to the press. */
+        if (state.hold_s != hold_s) {
+            /* A hold time left over from a forced shutdown would turn a normal
+             * "on" into "on and off again". The next connection looks whether
+             * the finger took the new one, and presses. So nothing it still says
+             * about this can pass for its answer to the press. */
+            rc = bot_set_hold(hold_s, &answer);
+            if (bot_refused(rc, answer, report)) return STEP_FINAL;
+            report->last_error = rc != 0 ? rc : BLE_HS_EBADDATA;
+            return STEP_AGAIN;
+        }
+        /* It may tell its state twice. */
         vTaskDelay(pdMS_TO_TICKS(1000));
         const uint8_t press[3] = { 0x57, 0x01, 0x00 };
         rc = bot_ask(press, sizeof(press), BOT_ANSWER_MS + hold_s * 1000U, &answer);
