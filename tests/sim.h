@@ -48,6 +48,10 @@ bool sim_run(int64_t ms, bool (*done)(void));
 /* Runs one function on a device, like a task of its firmware. */
 void sim_task(int device, void (*run)(void *), void *arg);
 bool board_visible(void);
+/* The board tells everybody that a new key is welcome. */
+bool board_window_open(void);
+/* Both devices lose their power for a second. */
+void sim_unplug(void);
 /* Another relay board takes the place of this one, and with the next call this one is back. */
 void sim_swap_board(void);
 /* The board still counts a connection that ended more than `ms` ago. */

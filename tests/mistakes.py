@@ -57,6 +57,18 @@ MISTAKES = {  # name: (file, right, wrong)
     'the KVM forgets the relay board that is replaced': (BUTTON,
         'if (s_configured && s_target.kind == PB_TARGET_RELAY && memcmp(s_target.address, target->address, 6) != 0) {', 'if (false) {'),
     'an old result stays on the panel': (BUTTON, '#define RESULT_KEPT_MS 600000U\n', '#define RESULT_KEPT_MS 6000000U\n'),
+    'after a restart an old result stays on the panel': (BUTTON,
+        "    if (s_last_press[0] != '\\0') (void)esp_timer_start_once(s_forget_timer, RESULT_KEPT_MS * 1000ULL);\n", ''),
+    'the end of the last result takes the new one with it': (BUTTON, '        (void)esp_timer_stop(s_forget_timer);\n', ''),
+    'the result of the button before comes back': (BUTTON, '    set_last_press(""); /* it may be about another button */\n', ''),
+    'the KVM says paired although it could not save the button': (BUTTON,
+        '    if (save_target("target", target) != ESP_OK) return "not-saved";\n', '    (void)save_target("target", target);\n'),
+    'the board takes a new key also after pairing': (BOARD, '    s_has_key = true;\n    close_window();\n', '    s_has_key = true;\n'),
+    'the board takes a new key also after its KVM came again': (BOARD,
+        '        paired = s_window_open; /* the same KVM again: it keeps its key */\n        close_window();\n', '        paired = s_window_open;\n'),
+    'the list stays on the panel after a press': (BUTTON, '        s_found_count = 0;\n        (void)esp_timer_stop', '        (void)esp_timer_stop'),
+    'the list stays on the panel after pairing': (BUTTON, '    s_found_count = 0; /* one stray tap in the old list would replace it */\n', ''),
+    'the finger keeps the long hold time': (CLIENT, '    (void)bot_set_hold(0, &answer);\n', '    (void)answer;\n'),
     'the KVM hangs for ever with Bluetooth': (BUTTON, '    (void)esp_timer_start_once(s_job_timer, JOB_MAX_MS * 1000ULL);\n', ''),
 }
 

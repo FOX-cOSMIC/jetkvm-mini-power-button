@@ -715,6 +715,12 @@ static void board_connected(void *arg)
 
 bool board_visible(void) { return w.advertising && !sim.board_deaf; }
 
+bool board_window_open(void)
+{
+    uint8_t flags = 0;
+    return pb_adv_decode(w.advert_data, sizeof(w.advert_data), &flags) && (flags & PB_ADV_OPEN) != 0;
+}
+
 static const ble_addr_t BOARD_ADDRESS[] = { { 0, { 0x01, 0, 0, 0, 0, 0xB0 } }, { 0, { 0x03, 0, 0, 0, 0, 0xB0 } } };
 static const ble_addr_t FINGER_ADDRESS = { 1, { 0x02, 0, 0, 0, 0, 0xF0 } };
 static bool same(const ble_addr_t *a, const ble_addr_t *b) { return memcmp(a, b, sizeof(*a)) == 0; }
@@ -1188,6 +1194,12 @@ static void power_cut(int device, int64_t off_ms)
     }
     (void)later(off_ms, WORLD, power_on, &sim.device[device]);
     if (running != NULL && running->device == device) leave(); /* and never comes back */
+}
+
+void sim_unplug(void)
+{
+    power_cut(KVM, 1000);
+    power_cut(BOARD, 1000);
 }
 
 void sim_swap_board(void)

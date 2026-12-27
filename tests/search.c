@@ -23,6 +23,7 @@
 #define PATIENCE_MS 480000 /* a KVM that hangs restarts after 5 minutes */
 #define CALM_MS 150000     /* the board repairs itself in less */
 #define WINDOW_MS 120000   /* a board takes a new key for this long after its button was held */
+#define KEPT_MS 600000     /* the panel shows a result for this long */
 
 /* ---- Faults: the steps of one run, and which of them go wrong ---- */
 
@@ -111,6 +112,8 @@ static const char *shown(const char *name)
     return text;
 }
 
+static bool list_empty(void) { look(); return strstr(panel, "\"found\":[]") != NULL; }
+
 static bool has_button(const char *id)
 {
     char words[60];
@@ -171,6 +174,7 @@ static void tap(const char *action)
         return;
     }
     if (!wait_for("\"phase\":\"idle\"", PATIENCE_MS)) broken("the KVM stays busy with a press");
+    if (!list_empty()) broken("a wrong tap in the old list could replace the button");
     const bool accepted = tap_number() > before; /* the page's own rule: else the result is that of an earlier tap */
     (void)snprintf(answer, sizeof(answer), "%s", accepted ? shown("lastPress") : "not-accepted");
     say("the panel says \"%s\"", answer);
@@ -238,6 +242,13 @@ static const char *pair(const char *id, bool hold)
         if (welcome && !sim.grave && result[0] == '\0') broken("no serious fault, but the list does not offer the button");
     }
     const bool paired = strcmp(result, "paired") == 0;
+    if (paired && hold && !sim.board_ill) {
+        const bool faulty = sim.faulty;
+        sim.faulty = false;
+        (void)sim_run(6000, NULL); /* the board tells the others within 5 s */
+        if (board_window_open()) broken("the board is paired and still takes a new key");
+        sim.faulty = faulty;
+    }
     if (!welcome && strcmp(result, "hold-button") == 0) {
         const bool faulty = sim.faulty;
         const int life = sim.device[KVM].life;
@@ -252,6 +263,7 @@ static const char *pair(const char *id, bool hold)
         broken("wants a held button although it was held");
     }
     if (paired && !has_button(id)) broken("says paired, but the KVM has no button");
+    if (paired && !list_empty()) broken("a wrong tap in the old list could replace the new button");
     if (!welcome && paired) broken("a board takes a new key although nobody held its button");
     if (welcome && strcmp(id, FINGER_ID) != 0 && !sim.grave && !paired) broken("no serious fault, but pairing fails: %s", result);
     return result;
@@ -278,16 +290,33 @@ static void next_press_works(void)
     if (sim.pressing) broken("the button stays pressed");
 }
 
+/* What was only in memory is gone, and with it the result of a press with an older button. */
+static void power_cut_changes_nothing(void)
+{
+    if (sim.wrong[0] != '\0') return;
+    say("both devices lose their power");
+    sim_unplug();
+    (void)sim_run(CALM_MS, kvm_on);
+    if (shown("lastPress")[0] != '\0' && !sim.result_lost) broken("after a power cut the panel shows a result from before the pairing");
+    next_press_works();
+}
+
 static void press(const char *first, const char *second)
 {
     sim.faulty = true;
+    const int life = sim.device[KVM].life;
     tap(first);
+    if (finger && plan.count == 0 && sim.finger_hold != 0) broken("the finger keeps the long hold time");
     if (second != NULL) {
         judge();
         tap(second);
     }
     calm();
     judge();
+    if (life != sim.device[KVM].life) {
+        (void)sim_run(KEPT_MS, NULL);
+        if (shown("lastPress")[0] != '\0') broken("after a restart the panel shows an old result for ever");
+    }
     next_press_works();
 }
 static void one_tap(void) { press("power-short", NULL); }
@@ -316,7 +345,7 @@ static void pair_new(const char *id, bool hold)
     if (strcmp(result, "paired") != 0 && strcmp(result = pair(id, hold), "paired") != 0) {
         broken("the second pairing fails: %s", result);
     }
-    next_press_works();
+    power_cut_changes_nothing();
 }
 static void pair_relay(void) { pair_new(RELAY_ID, true); }
 static void pair_finger(void) { sim.finger_there = true; pair_new(FINGER_ID, false); }
@@ -330,19 +359,23 @@ static void pair_slowly(void)
 }
 
 /* The same board again: whatever goes wrong, the button that worked still works. */
-static void pair_again(void)
+static void same_board(bool hold)
 {
     sim.faulty = true;
-    (void)pair(RELAY_ID, false);
+    (void)pair(RELAY_ID, hold);
     calm();
     next_press_works();
 }
+static void pair_again(void) { same_board(false); }
+static void pair_again_held(void) { same_board(true); }
 
 /* From the board to a finger and back again, with nobody at the board. */
 static void there_and_back(void)
 {
     sim.finger_there = true;
+    next_press_works();
     if (strcmp(pair(FINGER_ID, false), "paired") != 0) broken("the finger cannot replace the board");
+    next_press_works();
     pair_new(RELAY_ID, false);
 }
 
@@ -373,15 +406,35 @@ static void finger_then_failed_board(void) { failed_board_and_back(FINGER_ID, OT
 static void finger_tap(void) { sim.finger_there = true; one_tap(); }
 static void finger_two_taps(void) { sim.finger_there = true; long_then_short(); }
 
+static const char *const MOMENTS[] = { "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15",
+                                       "16", "17", "18", "19", "20", "deaf" };
+static int moment_of(const char *what, int count)
+{
+    sim.faulty = true;
+    const int moment = fault(what, MOMENTS, count);
+    sim.faulty = false;
+    return moment;
+}
+
+/* The KVM forgets a result after ten minutes. A tap at that very moment gets
+ * its own answer, and that one stays for its own ten minutes. */
+static void tap_as_a_result_goes(void)
+{
+    const int moment = moment_of("second tap, in steps of 0.4 s", 20);
+    next_press_works(); /* and 20 s more */
+    (void)sim_run(KEPT_MS - 20000 - 8000 + 400 * moment, NULL);
+    next_press_works();
+    (void)sim_run(KEPT_MS / 2, NULL);
+    if (strcmp(shown("lastPress"), "pressed") != 0) broken("the panel forgets a result too early");
+    (void)sim_run(KEPT_MS / 2, NULL);
+    if (shown("lastPress")[0] != '\0') broken("the panel shows an old result for ever");
+}
+
 /* After a day the board restarts itself; a tap at that very moment still
  * works, and a radio chip that has gone deaf does again. */
 static void a_day(void)
 {
-    sim.faulty = true;
-    static const char *const MOMENTS[] = { "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15",
-                                           "16", "17", "18", "19", "20", "deaf" };
-    const int moment = fault("tap, in steps of 0.4 s", MOMENTS, 21);
-    sim.faulty = false;
+    const int moment = moment_of("tap, in steps of 0.4 s", 21);
     sim.board_deaf = moment == 21;
     (void)sim_run(sim.device[BOARD].born + DAY_MS - sim.now - 3000 + 400 * moment, NULL);
     if (sim.board_deaf) (void)sim_run(3600 * 1000, NULL);
@@ -402,6 +455,7 @@ static const struct scenario { const char *name; void (*play)(void); int paired,
     { "pairing", pair_relay, NOTHING, 3 },
     { "pairing slowly, as the board's day ends", pair_slowly, NOTHING, 2 },
     { "pairing the same board again", pair_again, RELAY, 3 },
+    { "pairing the same board again, its button held", pair_again_held, RELAY, 2 },
     { "from the board to a finger and back", there_and_back, RELAY, 3 },
     { "to another board and back", other_board_and_back, RELAY, 2 },
     { "another board fails, a finger, and back", failed_board_then_finger, RELAY, 2 },
@@ -409,6 +463,7 @@ static const struct scenario { const char *name; void (*play)(void); int paired,
     { "finger: pairing", pair_finger, NOTHING, 3 },
     { "finger: short press", finger_tap, FINGER, 3 },
     { "finger: long press, then a short one", finger_two_taps, FINGER, 3 },
+    { "a press as the last result goes", tap_as_a_result_goes, RELAY, 3 },
     { "a day later", a_day, RELAY, 3 },
 };
 #define COUNT (sizeof(SCENARIOS) / sizeof(SCENARIOS[0]))
