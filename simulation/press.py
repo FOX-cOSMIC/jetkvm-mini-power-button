@@ -9,7 +9,7 @@ import sys
 import time
 
 from chips import PRESS_MS, SLACK_MS, emulator_stopped, expect, relay_presses
-from pairing import BUSY, POOR, World, allowance, explain, is_press, run_cases
+from pairing import allowance, BUSY, explain, honest, is_press, POOR, run_cases, World
 from paths import RUN
 
 # loss: share of lost packets. pauses: (mean gap s, length s) in which Wi-Fi owns the radio.
@@ -80,6 +80,7 @@ async def pair(name, number, count):
             button.lets_go = True  # the KVM must not hang up before the arm is up again
         for _ in range(count):
             row = await press(world, plan, plan.get('action', 'power-short'))
+            honest(row['said'], len(row['presses']))  # a false word is never the emulator's fault
             if row['said'] != plan.get('wanted', 'pressed') and (await emulator_stopped((*world.kvms, *world.boards)))[0]:
                 raise TimeoutError('a chip stands still')
             rows.append(dict(row, scenario=name, pair=number))

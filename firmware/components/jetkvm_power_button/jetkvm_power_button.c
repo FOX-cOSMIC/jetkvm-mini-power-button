@@ -47,6 +47,7 @@ static bool s_has_pending;
 static pb_target_t s_previous; /* the relay board that had the job before */
 static bool s_has_previous;
 static bool s_shown;
+static bool s_available;
 static pb_found_t s_found[FOUND_MAX];
 static int s_found_count;
 static pb_target_t s_choice;
@@ -164,8 +165,11 @@ bool jetkvm_power_button_init(void)
         (void)strlcpy(s_last_press, result.text, sizeof(s_last_press));
     }
     if (s_last_press[0] != '\0') (void)esp_timer_start_once(s_forget_timer, RESULT_KEPT_MS * 1000ULL);
+    s_available = true;
     return true;
 }
+
+bool jetkvm_power_button_available(void) { return s_available; }
 
 bool jetkvm_power_button_shown(void) { return s_shown; }
 
@@ -239,7 +243,13 @@ static const char *pair_chosen(const pb_target_t *target)
     }
     pb_client_pair(target, &RADIO, DEADLINE_MS, &report);
     log_result("pair", &report);
-    if (report.result == PB_RESULT_REFUSED) return refusal(target, &report, "hold-button");
+    if (report.result == PB_RESULT_REFUSED) {
+        /* The board does not have this key, so nobody may be told that it is ready. */
+        lock();
+        if (target->kind == PB_TARGET_RELAY) s_has_pending = false;
+        unlock();
+        return refusal(target, &report, "hold-button");
+    }
     if (report.result != PB_RESULT_DONE) return "not-reached";
     /* The relay board that had the job until now can be taken back without
      * anybody at its button, so its key stays. */

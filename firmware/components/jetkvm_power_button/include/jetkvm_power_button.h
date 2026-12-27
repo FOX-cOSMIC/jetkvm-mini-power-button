@@ -10,6 +10,8 @@
 
 /* Load the saved button; true when this device can drive one. */
 bool jetkvm_power_button_init(void);
+/* Whether that worked. Without it nothing below may be called. */
+bool jetkvm_power_button_available(void);
 
 /* Show or hide the panel. Hiding keeps the button paired: nobody may be there
  * to hold the board's button again. */

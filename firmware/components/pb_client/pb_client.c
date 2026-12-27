@@ -383,6 +383,7 @@ static int open_bot(void)
 #define BOT_OK 0x01
 #define BOT_BUSY 0x03 /* it did not move */
 #define BOT_ANSWER_MS 3000
+#define BOT_STATE_LENGTH 10 /* at least; its other answers are shorter */
 
 typedef struct {
     bool press_mode;
@@ -395,7 +396,7 @@ static int bot_state(uint8_t *answer, bot_state_t *state, pb_report_t *report)
     const uint8_t ask[2] = { 0x57, 0x02 };
     int rc = bot_ask(ask, sizeof(ask), BOT_ANSWER_MS, answer);
     if (rc != 0 || *answer != BOT_OK) return rc;
-    if (s_answer_length < 10) return BLE_HS_EBADDATA;
+    if (s_answer_length < BOT_STATE_LENGTH) return BLE_HS_EBADDATA;
     report->battery = (int8_t)(s_answer[1] & 0x7F);
     state->press_mode = (s_answer[9] & 0xF0) == 0;
     state->hold_s = s_answer_length > 10 ? s_answer[10] : -1;
@@ -456,6 +457,7 @@ static outcome_t press_bot(job_t *job, pb_report_t *report)
         vTaskDelay(pdMS_TO_TICKS(1000));
         const uint8_t press[3] = { 0x57, 0x01, 0x00 };
         rc = bot_ask(press, sizeof(press), BOT_ANSWER_MS + hold_s * 1000U, &answer);
+        if (rc == 0 && s_answer_length >= BOT_STATE_LENGTH) rc = BLE_HS_EBADDATA; /* that was its state once more */
         report->last_error = rc != 0 ? rc : answer;
         if (rc != 0) {
             report->result = PB_RESULT_UNKNOWN;

@@ -55,7 +55,8 @@ class Pins(Device):
 
     def gpio(self, pin, level):
         word = {RELAY: '@RELAY', LED: '@LIGHT'}.get(pin)
-        if word:
+        # Without power the emulator calls every pin high, because nobody drives it. A real relay is open then.
+        if word and self.board.on:
             self.board.log.append((time.monotonic(), f'{word} {int(bool(level))} {self.bus.now // 1_000_000}'))
 
 
@@ -135,15 +136,15 @@ class RadioChip:
         if self.on:
             await asyncio.sleep(0.3)  # what the pins did until now is still on its way here
             self.radio.power_off(self.controller)
+            self.on = False
             for one in self.processes:
                 await one.tell('en low')
-            self.on = False
 
     async def power_on(self, port):
         self.plug_in(port)
+        self.on = True
         for one in self.processes:
             await one.tell('en high')
-        self.on = True
 
     async def close(self):
         for one in self.processes:
@@ -425,6 +426,8 @@ async def restart_at_press(w):
     kvm, board = w.kvms[0], w.boards[0]
     expect('pairing', await kvm.pair(board.id, board), 'paired')
     during = w.number % 2
+    shown = {'extensionId': 'atx-power'}  # what the owner's first tap in the menu does; it has to stay
+    expect('panel', 'error' in await asyncio.to_thread(kvm.call, 'setActiveExtension', **shown), False)
     expect('answer', await kvm.ask(f'PRESS power-{"long" if during else "short"}'), 'ok')
     number = (await kvm.view())['presses']
     if during:
@@ -437,6 +440,7 @@ async def restart_at_press(w):
     view = await kvm.view()
     expect('after the restart', (view['phase'], view['lastPress']), ('idle', 'unclear' if during else 'pressed'))
     expect('number of the press', view['presses'], number)
+    expect('panel after the restart', (await asyncio.to_thread(kvm.call, 'getActiveExtension'))['result'], shown['extensionId'])
     await asyncio.sleep(12)  # a long press goes on without the Mini
     expect('press afterwards', await kvm.press(), 'pressed')
     lengths = (await w.lengths())[0]

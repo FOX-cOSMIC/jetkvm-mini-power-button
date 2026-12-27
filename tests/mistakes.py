@@ -13,6 +13,9 @@ PARTS = f'{os.path.dirname(HERE)}/firmware/components'
 WORK = f"{os.environ['PB_WORK']}/tests/mistakes"
 BOARD, CLIENT, BUTTON = 'pb_board/pb_board.c', 'pb_client/pb_client.c', 'jetkvm_power_button/jetkvm_power_button.c'
 
+PRESS = '''        const uint8_t press[3] = { 0x57, 0x01, 0x00 };
+        rc = bot_ask(press, sizeof(press), BOT_ANSWER_MS + hold_s * 1000U, &answer);
+'''
 MISTAKES = {  # name: (file, right, wrong)
     'the board forgets the press number': (BOARD, '    s_status.last_id = id;\n', '    s_status.last_id = 0;\n'),
     'the relay closes before the number is saved': (BOARD, '    if (save() != ESP_OK) {\n        s_status = before;',
@@ -40,11 +43,13 @@ MISTAKES = {  # name: (file, right, wrong)
         '    if (rc == 0) {'),
     'Bluetooth is stopped although it never ran': (CLIENT, '    if (s_host_ran) {\n', '    if (s_host_ran || true) {\n'),
     'any message counts as the answer of the finger': (CLIENT, 'event->notify_rx.attr_handle == s_read_handle &&', 'true &&'),
-    'a second answer of the finger passes for the press': (CLIENT, '        vTaskDelay(pdMS_TO_TICKS(1000));\n        const uint8_t press[3]', '        const uint8_t press[3]'),
+    'a second answer of the finger passes for the press': (CLIENT,
+        '        vTaskDelay(pdMS_TO_TICKS(1000));\n' + PRESS + '        if (rc == 0 && s_answer_length >= BOT_STATE_LENGTH) rc = BLE_HS_EBADDATA;', PRESS),
     'the hold time of the finger is not read back': (CLIENT, 'state.hold_s != hold_s) rc', 'false) rc'),
     'the finger is not given time for a long press': (CLIENT, '    if (hold_s == 0) return PB_RESULT_DONE;\n', '    if (hold_s < 99) return PB_RESULT_DONE;\n'),
     'the same board gets a new key': (BUTTON, '            const uint8_t *key = known_key(s_choice.address);\n', '            const uint8_t *key = NULL;\n'),
     'a board that has our key is shown as locked': (BUTTON, 's_found[at].state = PB_FOUND_READY;', '(void)0;'),
+    'a board that refused the key is shown as ready': (BUTTON, 'PB_TARGET_RELAY) s_has_pending = false;', 'PB_TARGET_RELAY) (void)0;'),
     'nothing on flash says that a press is under way': (BUTTON, '    set_last_press("unclear");\n', ''),
     'the result is kept without the number of its press': (BUTTON, '        s_presses = result.presses;\n', '        s_presses = esp_random() >> 2;\n'),
     'the KVM says not-pressed when it cannot save the result': (BUTTON, '    (void)save("result", &result, sizeof(result));\n',

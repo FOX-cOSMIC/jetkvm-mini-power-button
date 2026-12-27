@@ -238,6 +238,15 @@ static const char *pair(const char *id, bool hold)
         if (welcome && !sim.grave && result[0] == '\0') broken("no serious fault, but the list does not offer the button");
     }
     const bool paired = strcmp(result, "paired") == 0;
+    if (!welcome && strcmp(result, "hold-button") == 0) {
+        const bool faulty = sim.faulty;
+        const int life = sim.device[KVM].life;
+        sim.faulty = false;
+        if (ask_kvm(find, NULL) == NULL && listed(id, "ready") && sim.device[KVM].life == life) {
+            broken("the list calls a board ready that has just refused");
+        }
+        sim.faulty = faulty;
+    }
     if (sim.presses > 0) broken("pairing presses");
     if (hold && strcmp(result, "hold-button") == 0 && board == sim.device[BOARD].life && sim.now < held_at + WINDOW_MS) {
         broken("wants a held button although it was held");

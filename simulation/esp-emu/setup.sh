@@ -24,6 +24,7 @@ fi
 if [ ! -e c5/src/slave/build/network_adapter.elf ]; then
   mkdir -p c5; hosted=$PB_WORK/mini/managed_components/espressif__esp_hosted
   if [ ! -e c5/idf ]; then
+    rm -rf c5/idf.new
     git clone -q --depth 1 -b v5.5.4 https://github.com/espressif/esp-idf.git c5/idf.new
     git -C c5/idf.new submodule update --init --recursive --depth 1
     mv c5/idf.new c5/idf

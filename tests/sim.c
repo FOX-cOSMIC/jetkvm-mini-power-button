@@ -389,6 +389,8 @@ esp_err_t esp_timer_stop(esp_timer_handle_t timer)
     return ESP_OK;
 }
 
+bool esp_timer_is_active(esp_timer_handle_t timer) { return timer->event != NULL; }
+
 uint32_t esp_random(void)
 {
     w.random = w.random * 6364136223846793005ULL + 1442695040888963407ULL;

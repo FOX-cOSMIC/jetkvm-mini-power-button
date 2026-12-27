@@ -1,7 +1,7 @@
-// usage: node phonetest.mjs <url> <locale: de or en> <folder for pictures> [dark]
+// usage: node phonetest.mjs <address of phonetest.html> <locale: de or en> <folder for pictures> [dark]
 // Copy phonetest.html and phonetest.mjs to frontend/jetkvm-ui and phonetest.tsx to its src folder, start Vite there
-// (npx vite --host 127.0.0.1) and open <url>/phonetest.html. Needs Playwright with its Chromium,
-// or another Chromium named in PB_BROWSER.
+// (npx vite --host 127.0.0.1) and give the address it prints, with /phonetest.html at the end.
+// Needs Playwright with its Chromium, or another Chromium named in PB_BROWSER.
 import fs from "node:fs";
 
 import { chromium, devices } from "@playwright/test";
@@ -38,6 +38,8 @@ const cdp = await context.newCDPSession(page);
 
 /** Opens the panel from the menu bar, or the settings, of a Mini in this state. */
 async function open(mini = {}, extra = "") {
+  // Every case starts in a new tab as far as the page can tell; the very first page has no storage yet
+  await page.evaluate(() => sessionStorage.clear()).catch(() => undefined);
   await page.goto(`${url}?mini=${encodeURIComponent(JSON.stringify(mini))}${extra}`);
   if (theme === "dark") await page.evaluate(() => document.documentElement.classList.add("dark"));
   if (!extra) await openPanel();
@@ -352,6 +354,24 @@ check("the panel is closed", !(await power.isVisible()));
 await openPanel();
 await wait(1500);
 check("lost command, panel closed and opened: not pressed", await seen("power_button_not_pressed"));
+
+for (const [when, ms] of [
+  ["while it waits", 3000],
+  ["afterwards", 12000],
+]) {
+  await open(OLD);
+  await appears(text("power_button_pressed"));
+  await set("net.lose", "commands");
+  await tap();
+  await wait(ms);
+  await page.reload();
+  await openPanel();
+  await wait(1500);
+  check(`lost command, reloaded ${when}: no old result`, !(await seen("power_button_pressed")));
+  await wait(12000);
+  check(`lost command, reloaded ${when}: not pressed`, await seen("power_button_not_pressed"));
+  check(`lost command, reloaded ${when}: Power is free again`, await power.isEnabled());
+}
 
 // Without a connection the menu entry goes away, and the open panel with it
 for (const [when, ms] of [

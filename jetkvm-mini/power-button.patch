@@ -944,7 +944,7 @@ index b495cdf..ffb7894 100755
    "$cjson/cJSON.c" -lm -o "$out/kvm-mini-rpc-worker-media-test"
  "$out/kvm-mini-rpc-worker-media-test"
 diff --git a/components/webrtc_transport/webrtc_data_channels.c b/components/webrtc_transport/webrtc_data_channels.c
-index a47a7e0..999f9a0 100644
+index a47a7e0..e12f381 100644
 --- a/components/webrtc_transport/webrtc_data_channels.c
 +++ b/components/webrtc_transport/webrtc_data_channels.c
 @@ -1,3 +1,4 @@
@@ -952,17 +952,19 @@ index a47a7e0..999f9a0 100644
  #include "jetkvm_board_config.h"
  #include "jetkvm_factory_reset.h"
  #include "jetkvm_access.h"
-@@ -725,6 +726,14 @@ static void set_capability_providers(jetkvm_control_context_t *context)
+@@ -725,6 +726,16 @@ static void set_capability_providers(jetkvm_control_context_t *context)
      context->get_network_settings = jetkvm_network_settings_get;
      context->set_network_settings = jetkvm_network_settings_set;
      context->network_ipv6 = jetkvm_network_settings_ipv6_supported();
 +#if JETKVM_BOARD_WIFI_BUTTON
-+    context->power_button.shown = jetkvm_power_button_shown;
-+    context->power_button.show = jetkvm_power_button_show;
-+    context->power_button.search = jetkvm_power_button_search;
-+    context->power_button.pair = jetkvm_power_button_pair;
-+    context->power_button.press = jetkvm_power_button_press;
-+    context->power_button.describe = jetkvm_power_button_describe;
++    if (jetkvm_power_button_available()) {
++        context->power_button.shown = jetkvm_power_button_shown;
++        context->power_button.show = jetkvm_power_button_show;
++        context->power_button.search = jetkvm_power_button_search;
++        context->power_button.pair = jetkvm_power_button_pair;
++        context->power_button.press = jetkvm_power_button_press;
++        context->power_button.describe = jetkvm_power_button_describe;
++    }
 +#endif
  }
  
@@ -1473,12 +1475,13 @@ index 7d4ec82..d1d4ab8 100644
        )}
 diff --git a/frontend/jetkvm-ui/src/components/extensions/PowerButtonSetup.tsx b/frontend/jetkvm-ui/src/components/extensions/PowerButtonSetup.tsx
 new file mode 100644
-index 0000000..40274a8
+index 0000000..8cda448
 --- /dev/null
 +++ b/frontend/jetkvm-ui/src/components/extensions/PowerButtonSetup.tsx
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,309 @@
 +import { useCallback, useEffect, useState } from "react";
 +import { create } from "zustand";
++import { createJSONStorage, persist } from "zustand/middleware";
 +
 +import notifications from "@/notifications";
 +import { Button } from "@components/Button";
@@ -1508,17 +1511,30 @@ index 0000000..40274a8
 +
 +/**
 + * A tap on this page, kept until the KVM shows that it knows about it. Outside of the panel, which
-+ * goes away with every lost connection: it would come back with the result of an earlier press.
++ * goes away with every lost connection, and in the tab's storage, because a reloaded page would
++ * forget it too: both would come back with the result of an earlier press.
 + */
 +interface Tap {
 +  before: number; // the KVM's presses at that moment
-+  settled: number; // when its answer came or was given up
++  settled: number | null; // when its answer came or was given up, null: still waiting for it
 +  accepted: boolean;
 +  over: boolean;
 +  result: string;
 +}
 +
-+const useTap = create<{ tap: Tap | null }>(() => ({ tap: null }));
++const REQUEST_MS = 10_000; // so long an answer may take
++
++const useTap = create(
++  persist<{ tap: Tap | null }>(() => ({ tap: null }), {
++    name: "power-button-tap",
++    storage: createJSONStorage(() => sessionStorage),
++    merge: kept => {
++      const tap = (kept as { tap: Tap | null } | undefined)?.tap ?? null;
++      // The page that waited for the answer is gone, but the tap may still be on its way
++      return { tap: tap && { ...tap, settled: tap.settled ?? Date.now() + REQUEST_MS } };
++    },
++  }),
++);
 +const setTap = (tap: Tap | null) => useTap.setState({ tap });
 +
 +const POLL_MS = 1000;
@@ -1526,12 +1542,12 @@ index 0000000..40274a8
 +const STATE_TIMEOUT_MS = 30_000; // on a slow line a late state is better than none
 +
 +/** What is left of a tap once the KVM told its state after it. */
-+function follow(tap: Tap, now: PowerButton): Tap | null {
++function follow(tap: Tap & { settled: number }, now: PowerButton): Tap | null {
 +  const counted = now.presses > tap.before;
 +  const busy = now.phase !== "idle";
 +  // The KVM knows more about it than we do, or does something else by now
 +  if ((counted && (busy || now.lastPress)) || (tap.over && busy)) return null;
-+  if (tap.over) return performance.now() - tap.settled < RESULT_KEPT_MS ? tap : null;
++  if (tap.over) return Date.now() - tap.settled < RESULT_KEPT_MS ? tap : null;
 +  // Same number: the tap never arrived. A smaller one: the KVM could not save the last ones.
 +  const same = now.presses === tap.before && !tap.accepted;
 +  return { ...tap, over: true, result: same ? "not-pressed" : "unclear" };
@@ -1547,14 +1563,16 @@ index 0000000..40274a8
 +  const tap = useTap(store => store.tap);
 +
 +  const refresh = useCallback(async () => {
-+    const asked = performance.now();
++    const asked = Date.now();
 +    const resp = await request("getPowerButton", {}, STATE_TIMEOUT_MS);
 +    if (typeof resp === "string" || "error" in resp) return;
 +    const now = resp.result as unknown as PowerButton;
 +    setState(now);
 +    // A state from before the tap was settled says nothing about it
 +    const last = useTap.getState().tap;
-+    if (last && asked >= last.settled) setTap(follow(last, now));
++    if (last?.settled != null && asked >= last.settled) {
++      setTap(follow({ ...last, settled: last.settled }, now));
++    }
 +  }, [request]);
 +
 +  useEffect(() => {
@@ -1582,9 +1600,9 @@ index 0000000..40274a8
 +  const press = async (action: string, name: string) => {
 +    if (!state) return;
 +    const tap = { before: state.presses, accepted: false, over: false, result: "pressing" };
-+    setTap({ ...tap, settled: Infinity });
++    setTap({ ...tap, settled: null });
 +    const resp = await request("setATXPowerAction", { action });
-+    const settled = performance.now();
++    const settled = Date.now();
 +    if (resp === "timeout") {
 +      setTap({ ...tap, settled, result: "unclear" });
 +    } else if (resp === "unsent" || "error" in resp) {

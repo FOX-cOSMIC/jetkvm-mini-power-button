@@ -32,24 +32,28 @@ One KVM presses one button.
 2. Relay board: hold its button for 3 seconds until it blinks. SwitchBot Bot: close the SwitchBot app.
 3. Tap **Pair** next to the device.
 
-"Paired" means that both sides have stored it. There is nothing to repeat after a power cut. The KVM connects anew for every press and is not connected in between.
+"Paired" means that both sides have stored it. There is nothing to repeat after a power cut. Only a factory reset of the KVM deletes the pairing; a relay board then needs somebody at its button again. The KVM connects anew for every press and is not connected in between.
 
 A SwitchBot Bot in reach can be paired by any KVM, and its address is the only thing that tells two of them apart. So pair and try one after the other.
 
 ## Build
 
-You need git, CMake, Ninja, Python 3.10 or newer and Node.js 22, and about 15 GB of space.
+You need git, CMake, Ninja, Python 3.11 or newer and Node.js 22, and about 15 GB of space. The simulations, not the programs for the real devices, also need the libraries of QEMU, which the script does not install:
+
+- Debian, Ubuntu: `apt install libgcrypt20 libglib2.0-0 libpixman-1-0 libsdl2-2.0-0 libslirp0`
+- Mac: `brew install libgcrypt glib pixman sdl2 libslirp`
 
 ```sh
 simulation/setup.sh mini
 ```
 
-This fetches ESP-IDF 6.0.2 and [JetKVM's firmware](https://github.com/jetkvm/mini) at the commit this was made for, puts the power button in, and builds both programs in `.work`. To do it by hand in a checkout of your own, run `jetkvm-mini/apply.sh <checkout>` and follow JetKVM's build instructions.
+This fetches ESP-IDF 6.0.2 and [JetKVM's firmware](https://github.com/jetkvm/mini) at the commit this was made for, puts the power button in, and builds both programs in `.work`. To do it by hand, check out JetKVM's commit `ccd40e0ede51eab755323f1fa23f27ce763f80f3`, run `jetkvm-mini/apply.sh <checkout>` and follow JetKVM's build instructions.
 
 Flash the relay board:
 
 ```sh
-. .work/idf/export.sh   # with IDF_TOOLS_PATH=.work/idf-tools
+export PB_WORK=$PWD/.work
+. simulation/env.sh
 idf.py -C firmware/relay-board -B .work/build/board-real -p <port> flash
 ```
 
@@ -61,12 +65,12 @@ Flash the Mini as JetKVM describes it, from `.work/mini/build-wifi`.
 2. It reads the state of the board and sends the command with a press number and a signature. A random number of this connection goes into the signature.
 3. The board stores the press number before it closes the relay. If the same number comes again, the board answers without pressing again.
 4. The board measures the length of the press itself. If the link breaks, the relay still opens on time. A second timer opens it if the program hangs.
-5. The KVM asks until the board says "done". It tries for up to 40 seconds and restarts Bluetooth if that hangs.
+5. The KVM asks until the board says "done". It tries for up to 40 seconds, for a long press 51, and restarts Bluetooth if that hangs.
 6. The result is "pressed", "not pressed", "unclear" or "refused".
 
 A SwitchBot Bot knows no press numbers. If its answer gets lost after the press, the KVM reports "unclear" and repeats nothing. "Pressed" means here that the Bot has accepted the press and, for the long one, that the link held until the end. Nobody can tell whether its arm really hit the button: watch the power light.
 
-If the KVM itself restarts during a press, it reports "unclear" afterwards. A result it already had is still there after a restart. The panel shows a result for ten minutes.
+If the KVM itself restarts during a press, it reports "unclear" afterwards. A result it already had is still there after a restart. The panel shows a result for ten minutes, counted again after a restart.
 
 [The specification](docs/specs/2026-12-27-first-connection.md) has the decisions, the limits and the 32 checks.
 
@@ -86,7 +90,7 @@ tests/run.sh deep                        # 10 to 15 minutes
 simulation/setup.sh                      # about 5 GB
 simulation/pairing_groups.sh a           # one group of scenarios, a to s
 simulation/all_groups.sh                 # everything, about an hour and a half
-simulation/setup.sh mini esp-emu         # the complete firmware as well
+simulation/setup.sh mini esp-emu         # the complete firmware as well; not on a Mac with an Intel chip
 .work/venv/bin/python simulation/esp-emu/real.py relay_quiet 1
 .work/venv/bin/python simulation/mistakes.py build   # deliberate mistakes that the tests must notice
 .work/venv/bin/python simulation/mistakes.py run
@@ -116,8 +120,8 @@ In this order, each step before the next:
   - [`rpc-own-response`](jetkvm-mini/patches/esp_hosted-2.12.3-rpc-own-response.patch): two tasks of the Mini that asked the radio chip at the same time got each other's answer. JetKVM's own firmware then sometimes starts without a network address, too.
   - [`hci-rx-guard`](jetkvm-mini/patches/esp_hosted-2.12.3-hci-rx-guard.patch): a Bluetooth packet that came after Bluetooth was switched off went into freed memory. Espressif fixed this in a later version.
 - NimBLE waits 20 seconds for every answer of the radio chip. If that chip stays silent, the message takes up to about two and a half minutes. A press that is not over after 5 minutes restarts the KVM.
-- The KVM also restarts itself when its radio chip has not answered for a minute, whatever it was doing, and ten minutes after a start at which that chip did not start. JetKVM's own firmware stayed off the network for good in the emulator when that chip alone had restarted.
-- The relay board restarts itself when Bluetooth does not work for 40 seconds, and once a day when nothing is going on. It never does that during a press.
+- The KVM also restarts itself when its radio chip has not answered for a minute, even in the middle of a press, and ten minutes after a start at which that chip did not start. JetKVM's own firmware stayed off the network for good in the emulator when that chip alone had restarted.
+- The relay board restarts itself when Bluetooth does not work for 40 seconds, and once a day when nothing is going on. It never does that during a press, unless its own program hangs; then the restart opens the relay.
 - Nobody notices by itself that the board has no power or the Bot's battery is empty. Press once in a while, or look at the battery level in the panel after a press.
 - The power light in the panel shows the state of the USB connection. A computer that sleeps may look as if it were off.
 
@@ -135,4 +139,4 @@ In this order, each step before the next:
 
 ## Licence
 
-[MIT](LICENSE). The patches in `jetkvm-mini/power-button.patch` change JetKVM's firmware (MIT, Copyright 2026 JetKVM). The NimBLE patches change Apache-licensed code from ESP-IDF and Apache NimBLE and are under the Apache License 2.0.
+[MIT](LICENSE). `jetkvm-mini/power-button.patch` changes JetKVM's firmware (MIT, Copyright 2026 JetKVM). The five patches in `jetkvm-mini/patches` and `simulation/nimble-uart.patch` change code from ESP-IDF, Apache NimBLE and ESP-Hosted and are under the [Apache License 2.0](LICENSE-APACHE).

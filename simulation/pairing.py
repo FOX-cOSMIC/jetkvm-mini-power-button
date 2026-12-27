@@ -409,8 +409,11 @@ async def kvm_power_cut(w):
     pressing.cancel()
     await w.restart(kvm)
     w.radio.on_central_data = w.radio.on_peripheral_data = None
+    # after "sent", the button's answer may have been faster than the power cut
+    allowed = ('unclear', 'pressed') if kvm.report('press').get('result') == 0 else ('unclear',)
     view = await kvm.view()
-    expect('after the restart', (view['phase'], view['presses'], view['lastPress']), ('idle', 1, 'unclear'))
+    expect('after the restart', (view['phase'], view['presses']), ('idle', 1))
+    expect(f'"{view["lastPress"]}" after the restart', view['lastPress'] in allowed, True)
     expect('next press', await kvm.press(), 'pressed')
     expect('presses', await w.lengths(), [{'before': [], 'sent': [500], 'held': [PRESS_MS['power-long']]}[moment] + [500]])
     return f"{'finger' if finger else 'relay'}, {moment}"
@@ -823,9 +826,10 @@ async def ends_not_reported(w):
         expect('press', await kvm.press(), 'pressed')
         count += 1
         await asyncio.sleep(1)
-    expect('board is full', not board.controller.le_legacy_advertiser.enabled, board.controller.new_handles)
-    start = time.monotonic()
-    while not board.controller.le_legacy_advertiser.enabled and time.monotonic() - start < 130:
+    if board.controller.new_handles:
+        expect('board is visible', board.controller.le_legacy_advertiser.enabled, False)
+    start, patience = time.monotonic(), 130 if board.controller.new_handles else 10
+    while not board.controller.le_legacy_advertiser.enabled and time.monotonic() - start < patience:
         await asyncio.sleep(0.05)
     back = time.monotonic() - start
     expect('board is visible again', board.controller.le_legacy_advertiser.enabled, True)

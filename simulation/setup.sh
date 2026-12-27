@@ -3,8 +3,10 @@
 # Fetches what the simulation needs into .work (or $PB_WORK) and builds the simulated programs.
 #   mini      also fetches JetKVM's firmware, puts the power button in and builds it, and the real relay board
 #   esp-emu   also fetches Espressif's emulator and builds the Mini's radio chip program (needs mini)
-# Needs git, cmake, ninja, Python 3.10 or newer; for "mini" Node.js 22. Takes 5 to 15 GB.
+# Needs git, cmake, ninja, Python 3.11 or newer and the libraries of QEMU (README); for "mini" Node.js 22.
+# Takes 5 to 15 GB. After an interruption, start it again.
 set -e
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || { echo "Python 3.11 or newer is needed"; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd); repo=$(dirname "$here")
 export PB_WORK=${PB_WORK:-$repo/.work}
 mkdir -p "$PB_WORK/run"; cd "$PB_WORK"
@@ -13,6 +15,7 @@ wanted="$*"
 
 fetch_idf() { # version, folder, chips
   if [ ! -e "$2" ]; then
+    rm -rf "$2.new"
     git clone --depth 1 -b "$1" https://github.com/espressif/esp-idf.git "$2.new"
     git -C "$2.new" submodule update --init --recursive --depth 1
     mv "$2.new" "$2"
@@ -31,11 +34,16 @@ fetch_qemu() {
     *) echo "Espressif offers no QEMU for this system"; exit 1 ;;
   esac
   local folder=idf-tools/tools/qemu-riscv32/esp_develop_$version file=qemu-riscv32-softmmu-esp_develop_$version-$system.tar.xz
-  if [ -e "$folder" ]; then return; fi
-  curl -fsSL -o "$file" "https://github.com/espressif/qemu/releases/download/esp-develop-${version/_/-}/$file"
-  echo "$sum  $file" | shasum -a 256 -c -
-  mkdir -p "$folder.new"; tar -xJf "$file" -C "$folder.new"; rm "$file"
-  mv "$folder.new" "$folder"
+  if [ ! -e "$folder" ]; then
+    rm -rf "$folder.new"
+    curl -fsSL -o "$file" "https://github.com/espressif/qemu/releases/download/esp-develop-${version/_/-}/$file"
+    echo "$sum  $file" | shasum -a 256 -c -
+    mkdir -p "$folder.new"; tar -xJf "$file" -C "$folder.new"; rm "$file"
+    mv "$folder.new" "$folder"
+  fi
+  # names the library that is missing; the programs for the real devices build without it
+  "$folder/qemu/bin/qemu-system-riscv32" --version > /dev/null ||
+    echo "QEMU does not start, so the simulation will not work. README lists the libraries it needs." >&2
 }
 patch_once() { # folder, patch
   if git -C "$1" apply --reverse --check "$2" 2> /dev/null; then return; fi
@@ -51,6 +59,7 @@ venv/bin/python -m pip install -q bumble==0.0.236 esp-idf-nvs-partition-gen
 
 if wants mini; then
   if [ ! -e mini ]; then
+    rm -rf mini.new
     git clone https://github.com/jetkvm/mini.git mini.new
     git -C mini.new checkout -q ccd40e0ede51eab755323f1fa23f27ce763f80f3
     "$repo/jetkvm-mini/apply.sh" mini.new

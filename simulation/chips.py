@@ -58,7 +58,7 @@ async def emulator_stopped(chips):
 
 class Unexpected(AssertionError):
     """A result that differs. Nothing going on any more can be a stopped emulator; a wrong count never."""
-    NO_CONTACT = {'', 'not-found', 'not-ready', 'nothing-found', 'not-reached', 'not-pressed', 'unclear', 'still closed'}
+    NO_CONTACT = {'', 'not-found', 'not-ready', 'nothing-found', 'not-reached', 'not-pressed', 'unclear'}
 
     def __init__(self, what, got, wanted):
         super().__init__(f'{what}: {got!r} instead of {wanted!r}')

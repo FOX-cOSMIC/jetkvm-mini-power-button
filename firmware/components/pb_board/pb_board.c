@@ -432,9 +432,11 @@ static void window_expired(void *arg)
         (void)esp_timer_start_once(s_window_timer, LOCK_MS * 1000ULL);
         return;
     }
-    close_window();
+    /* Somebody held the button again in this very moment: the new window goes on. */
+    const bool again = esp_timer_is_active(s_window_timer);
+    if (!again) close_window();
     xSemaphoreGive(s_lock);
-    if (s_config.on_window != NULL) s_config.on_window(PB_WINDOW_CLOSED);
+    if (!again && s_config.on_window != NULL) s_config.on_window(PB_WINDOW_CLOSED);
 }
 
 void pb_board_open_window(void)
