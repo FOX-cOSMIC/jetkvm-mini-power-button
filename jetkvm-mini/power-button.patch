@@ -1,0 +1,2030 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 7603f65..b7227aa 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -84,6 +84,14 @@ apply_idf_patch(patches/esp-idf-6.0.2-lwip-raw-netif-state.patch)
+ # The HTTP server's control socket on 127.0.0.1 carries function pointers; no
+ # broadcast from the network may reach it.
+ apply_idf_patch(patches/esp-idf-6.0.2-lwip-loopback-broadcast.patch)
++# A Bluetooth command without an answer locked NimBLE's two tasks for ever.
++apply_idf_patch(patches/esp-idf-6.0.2-nimble-hci-timeout.patch)
++# Switching the NimBLE host off freed its timer while the host task could still
++# be handling it on the other core: the Mini crashed now and then after a search.
++apply_idf_patch(patches/esp-idf-6.0.2-nimble-host-timer-lifetime.patch)
++# A power cut while a blob was being replaced could lose the old value too, and
++# with it the power button's key (ESP-IDF issue 19212, PR 19376).
++apply_idf_patch(patches/esp-idf-6.0.2-nvs-blob-power-cut.patch)
+ # The DHCP option hook's declaration names struct dhcp before lwIP declares it,
+ # which fails to compile once CONFIG_LWIP_HOOK_DHCP_EXTRA_OPTION_CUSTOM is set.
+ apply_idf_patch(patches/esp-idf-6.0.2-lwip-dhcp-option-hook-declaration.patch)
+@@ -259,6 +267,12 @@ apply_managed_component_patch(patches/esp_hosted-2.12.3-small-frames-first.patch
+ # The SDIO read and write tasks hand the bus lock to each other, so a stream
+ # of receive interrupts cannot starve the write task.
+ apply_managed_component_patch(patches/esp_hosted-2.12.3-sdio-bus-handoff.patch)
++# Two tasks that asked the C5 at the same time could get each other's answer:
++# the station then started without its MAC address and never got onto the network.
++apply_managed_component_patch(patches/esp_hosted-2.12.3-rpc-own-response.patch)
++# A Bluetooth packet that arrived after NimBLE was switched off went into
++# memory that was already freed (fixed the same way in esp_hosted 2.12.13).
++apply_managed_component_patch(patches/esp_hosted-2.12.3-hci-rx-guard.patch)
+ apply_managed_component_patch(patches/network_provisioning-1.2.4-configurable-wifi-storage.patch)
+ apply_managed_component_patch(patches/network_provisioning-1.2.4-scan-one-channel-per-band-slot.patch)
+ apply_managed_component_patch(patches/network_provisioning-1.2.4-connect-channel-hint.patch)
+diff --git a/components/control_protocol/CMakeLists.txt b/components/control_protocol/CMakeLists.txt
+index 882f102..10ab338 100644
+--- a/components/control_protocol/CMakeLists.txt
++++ b/components/control_protocol/CMakeLists.txt
+@@ -17,6 +17,7 @@ idf_component_register(
+          "keyboard_macro_hid.c"
+          "keyboard_layouts.c"
+          "rpc_wol.c"
++         "rpc_power.c"
+          "rpc_usb.c"
+          "rpc_virtual_media.c"
+          "rpc_os_services.c"
+diff --git a/components/control_protocol/control_protocol_internal.h b/components/control_protocol/control_protocol_internal.h
+index 8d04ed2..3e2e890 100644
+--- a/components/control_protocol/control_protocol_internal.h
++++ b/components/control_protocol/control_protocol_internal.h
+@@ -259,6 +259,20 @@ bool rpc_get_wake_on_lan_devices(const jetkvm_control_context_t *context,
+ bool rpc_set_wake_on_lan_devices(const jetkvm_control_context_t *context,
+                                  const cJSON *params,
+                                  rpc_dispatch_result_t *dispatch);
++bool rpc_get_active_extension(const jetkvm_control_context_t *context, const cJSON *params,
++        rpc_dispatch_result_t *dispatch);
++bool rpc_set_active_extension(const jetkvm_control_context_t *context, const cJSON *params,
++        rpc_dispatch_result_t *dispatch);
++bool rpc_get_power_button(const jetkvm_control_context_t *context, const cJSON *params,
++        rpc_dispatch_result_t *dispatch);
++bool rpc_search_power_button(const jetkvm_control_context_t *context, const cJSON *params,
++        rpc_dispatch_result_t *dispatch);
++bool rpc_pair_power_button(const jetkvm_control_context_t *context, const cJSON *params,
++        rpc_dispatch_result_t *dispatch);
++bool rpc_get_atx_state(const jetkvm_control_context_t *context, const cJSON *params,
++        rpc_dispatch_result_t *dispatch);
++bool rpc_set_atx_power_action(const jetkvm_control_context_t *context, const cJSON *params,
++        rpc_dispatch_result_t *dispatch);
+ bool rpc_send_wol_magic_packet(const jetkvm_control_context_t *context,
+                                const cJSON *params,
+                                rpc_dispatch_result_t *dispatch);
+diff --git a/components/control_protocol/include/jetkvm_control.h b/components/control_protocol/include/jetkvm_control.h
+index d2eddce..6f590b8 100644
+--- a/components/control_protocol/include/jetkvm_control.h
++++ b/components/control_protocol/include/jetkvm_control.h
+@@ -1582,6 +1582,15 @@ typedef struct {
+     jetkvm_storage_download_context_t storage_download;
+     jetkvm_wake_host_fn wake_host;
+     jetkvm_send_wol_fn send_wol;
++    /** The computer's power button behind a Bluetooth relay or finger. */
++    struct {
++        bool (*shown)(void);
++        const char *(*show)(bool shown);
++        const char *(*search)(void);
++        const char *(*pair)(const char *id);
++        const char *(*press)(const char *action);
++        void (*describe)(char *json, size_t size);
++    } power_button;
+     jetkvm_wol_devices_context_t wol_devices;
+     jetkvm_keyboard_macros_context_t keyboard_macros;
+     jetkvm_jiggler_context_t jiggler;
+diff --git a/components/control_protocol/jetkvm_control.c b/components/control_protocol/jetkvm_control.c
+index 8e5296a..5a7ded5 100644
+--- a/components/control_protocol/jetkvm_control.c
++++ b/components/control_protocol/jetkvm_control.c
+@@ -325,6 +325,13 @@ static const rpc_method_t s_rpc_methods[] = {
+     { "setUsbDebuggingState", rpc_set_usb_debugging_state },
+     { "wakeHost", rpc_wake_host },
+     { "sendWOLMagicPacket", rpc_send_wol_magic_packet },
++    { "getActiveExtension", rpc_get_active_extension },
++    { "setActiveExtension", rpc_set_active_extension },
++    { "getPowerButton", rpc_get_power_button },
++    { "searchPowerButton", rpc_search_power_button },
++    { "pairPowerButton", rpc_pair_power_button },
++    { "getATXState", rpc_get_atx_state },
++    { "setATXPowerAction", rpc_set_atx_power_action },
+     { "getWakeOnLanDevices", rpc_get_wake_on_lan_devices },
+     { "setWakeOnLanDevices", rpc_set_wake_on_lan_devices },
+     { "getKeyboardMacros", rpc_get_keyboard_macros },
+diff --git a/components/control_protocol/rpc_power.c b/components/control_protocol/rpc_power.c
+new file mode 100644
+index 0000000..5400895
+--- /dev/null
++++ b/components/control_protocol/rpc_power.c
+@@ -0,0 +1,106 @@
++/*
++ * SPDX-FileCopyrightText: 2026
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "control_protocol_internal.h"
++
++#include <stdlib.h>
++#include <string.h>
++
++#define DESCRIPTION_MAX 1536
++
++static const char *text_param(const cJSON *params, const char *name)
++{
++    const cJSON *item = rpc_param(params, name);
++    return cJSON_IsString(item) ? item->valuestring : NULL;
++}
++
++static bool answer(rpc_dispatch_result_t *dispatch, const char *error)
++{
++    if (error != NULL) return set_hid_unavailable(dispatch, error);
++    dispatch->result = cJSON_CreateNull();
++    return dispatch->result != NULL;
++}
++
++bool rpc_get_active_extension(const jetkvm_control_context_t *context, const cJSON *params,
++                              rpc_dispatch_result_t *dispatch)
++{
++    (void)params;
++    const bool shown = context->power_button.shown && context->power_button.shown();
++    dispatch->result = cJSON_CreateString(shown ? "atx-power" : "");
++    return dispatch->result != NULL;
++}
++
++bool rpc_set_active_extension(const jetkvm_control_context_t *context, const cJSON *params,
++                              rpc_dispatch_result_t *dispatch)
++{
++    const char *id = text_param(params, "extensionId");
++    if (id == NULL || context->power_button.show == NULL) {
++        return set_invalid_hid_params(dispatch, "extensionId expected");
++    }
++    if (id[0] != '\0' && strcmp(id, "atx-power") != 0) {
++        return set_hid_unavailable(dispatch, "This device has only the power button");
++    }
++    return answer(dispatch, context->power_button.show(id[0] != '\0'));
++}
++
++/* No wire tells us the power LED, but a running computer configures USB. */
++bool rpc_get_atx_state(const jetkvm_control_context_t *context, const cJSON *params,
++                       rpc_dispatch_result_t *dispatch)
++{
++    (void)params;
++    jetkvm_usb_state_t usb = JETKVM_USB_STATE_NOT_ATTACHED;
++    const bool on = context->get_usb_state && context->get_usb_state(&usb, context->hid_state_ctx) &&
++        usb == JETKVM_USB_STATE_CONFIGURED;
++    cJSON *result = cJSON_CreateObject();
++    if (result == NULL || !cJSON_AddBoolToObject(result, "power", on) ||
++        !cJSON_AddBoolToObject(result, "hdd", false)) {
++        cJSON_Delete(result);
++        return false;
++    }
++    dispatch->result = result;
++    return true;
++}
++
++bool rpc_set_atx_power_action(const jetkvm_control_context_t *context, const cJSON *params,
++                              rpc_dispatch_result_t *dispatch)
++{
++    const char *action = text_param(params, "action");
++    if (action == NULL || context->power_button.press == NULL) {
++        return set_invalid_hid_params(dispatch, "action expected");
++    }
++    return answer(dispatch, context->power_button.press(action));
++}
++
++/* The panel asks for this every second while it searches, pairs or presses. */
++bool rpc_get_power_button(const jetkvm_control_context_t *context, const cJSON *params,
++                          rpc_dispatch_result_t *dispatch)
++{
++    (void)params;
++    if (context->power_button.describe == NULL) return set_hid_unavailable(dispatch, "No power button");
++    char *json = malloc(DESCRIPTION_MAX);
++    if (json == NULL) return false;
++    context->power_button.describe(json, DESCRIPTION_MAX);
++    dispatch->result = cJSON_Parse(json);
++    free(json);
++    return dispatch->result != NULL;
++}
++
++bool rpc_search_power_button(const jetkvm_control_context_t *context, const cJSON *params,
++                             rpc_dispatch_result_t *dispatch)
++{
++    (void)params;
++    if (context->power_button.search == NULL) return set_hid_unavailable(dispatch, "No power button");
++    return answer(dispatch, context->power_button.search());
++}
++
++bool rpc_pair_power_button(const jetkvm_control_context_t *context, const cJSON *params,
++                           rpc_dispatch_result_t *dispatch)
++{
++    const char *id = text_param(params, "id");
++    if (id == NULL || context->power_button.pair == NULL) {
++        return set_invalid_hid_params(dispatch, "id expected");
++    }
++    return answer(dispatch, context->power_button.pair(id));
++}
+diff --git a/components/control_protocol/rpc_video.c b/components/control_protocol/rpc_video.c
+index 2a5b247..ef70495 100644
+--- a/components/control_protocol/rpc_video.c
++++ b/components/control_protocol/rpc_video.c
+@@ -32,7 +32,7 @@ static bool add_capability(cJSON *list, bool present, const char *name)
+ }
+ 
+ /* Optional features the UI may gate on.  This firmware has no device shell,
+- * extension port, USB serial function, custom EDID, upload data channel,
++ * USB serial function, custom EDID, upload data channel,
+  * loopback-only mode or log-level control. It reports "tls" only
+  * when the build registered an HTTPS provider that can read and change the
+  * TLS state: the UI shows an editable HTTPS setting for it.  getTLSState and
+@@ -62,7 +62,9 @@ static bool add_capability(cJSON *list, bool present, const char *name)
+  * by time of day (getDisplaySchedule, setDisplaySchedule,
+  * getDisplayScheduleTimezones), so the UI shows those settings.
+  * "wireguard": the device can join a WireGuard VPN, so the UI shows the
+- * WireGuard page. */
++ * WireGuard page.
++ * "extensions" and "power_button": the build has the Bluetooth power button, so
++ * the UI shows the extension menu, with the power button as its only entry. */
+ static cJSON *device_capabilities_json(const jetkvm_control_context_t *context)
+ {
+     cJSON *result = cJSON_CreateArray();
+@@ -73,7 +75,10 @@ static cJSON *device_capabilities_json(const jetkvm_control_context_t *context)
+     const bool has_wifi = context && context->get_wifi_settings &&
+         context->get_wifi_settings(&wifi, context->network_ctx) && wifi.available;
+     const jetkvm_tailscale_context_t *ts = tailscale_context(context);
+-    if (!add_capability(result, tls_get && tls_set, "tls") ||
++    const bool power_button = context && context->power_button.describe != NULL;
++    if (!add_capability(result, power_button, "extensions") ||
++        !add_capability(result, power_button, "power_button") ||
++        !add_capability(result, tls_get && tls_set, "tls") ||
+         !add_capability(result, context && context->virtual_media.get_state, "removable_storage") ||
+         !add_capability(result, has_wifi, "wifi") ||
+         !add_capability(result, s_default_os_services.get_settings != NULL,
+diff --git a/components/control_protocol/tests/run_host_test.sh b/components/control_protocol/tests/run_host_test.sh
+index 952cc44..14da1d5 100755
+--- a/components/control_protocol/tests/run_host_test.sh
++++ b/components/control_protocol/tests/run_host_test.sh
+@@ -18,6 +18,7 @@ cc -std=c11 -Wall -Wextra -Werror -DEXPECTED_LAYOUT_COUNT="${#layouts[@]}" \
+   "$repo_root/components/control_protocol/rpc_display_settings.c" \
+   "$repo_root/components/control_protocol/rpc_usb.c" \
+   "$repo_root/components/control_protocol/rpc_wol.c" \
++  "$repo_root/components/control_protocol/rpc_power.c" \
+   "$repo_root/components/control_protocol/rpc_system.c" \
+   "$repo_root/components/control_protocol/rpc_ota.c" \
+   "$repo_root/components/control_protocol/rpc_tls.c" \
+@@ -36,6 +37,7 @@ cc -std=c11 -Wall -Wextra -Werror -DEXPECTED_LAYOUT_COUNT="${#layouts[@]}" \
+   "$repo_root/components/control_protocol/jetkvm_hidrpc.c" \
+   "$repo_root/components/control_protocol/tests/test_jetkvm_control.c" \
+   "$repo_root/components/control_protocol/tests/test_os_services.c" \
++  "$repo_root/components/control_protocol/tests/test_power_button.c" \
+   "$repo_root/managed_components/espressif__cjson/cJSON/cJSON.c" \
+   -lm -o "$binary"
+ "$binary"
+diff --git a/components/control_protocol/tests/test_jetkvm_control.c b/components/control_protocol/tests/test_jetkvm_control.c
+index 0eb2081..71e1d2e 100644
+--- a/components/control_protocol/tests/test_jetkvm_control.c
++++ b/components/control_protocol/tests/test_jetkvm_control.c
+@@ -2415,6 +2415,7 @@ static void test_usb_debugging(void)
+         "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[]}");
+ }
+ 
++void test_power_button(void);
+ void test_os_services(void); /* test_os_services.c */
+ 
+ 
+@@ -5123,6 +5124,7 @@ int main(void)
+ 
+     test_local_display();
+     test_display_schedule();
++    test_power_button();
+     puts("JetKVM control protocol vectors: OK");
+     return 0;
+ }
+diff --git a/components/control_protocol/tests/test_power_button.c b/components/control_protocol/tests/test_power_button.c
+new file mode 100644
+index 0000000..bc62271
+--- /dev/null
++++ b/components/control_protocol/tests/test_power_button.c
+@@ -0,0 +1,91 @@
++/* Power button RPC vectors. main() in test_jetkvm_control.c runs
++ * test_power_button(). The panel in the browser uses exactly these calls. */
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "jetkvm_control.h"
++
++void test_power_button(void);
++
++static bool s_shown;
++static char s_last[64];
++static const char *s_refusal;
++
++static bool shown(void) { return s_shown; }
++
++static const char *show(bool value)
++{
++    s_shown = value;
++    return s_refusal;
++}
++
++static const char *search(void)
++{
++    (void)snprintf(s_last, sizeof(s_last), "search");
++    return s_refusal;
++}
++
++static const char *pair(const char *id)
++{
++    (void)snprintf(s_last, sizeof(s_last), "pair %s", id);
++    return s_refusal;
++}
++
++static const char *press(const char *action)
++{
++    (void)snprintf(s_last, sizeof(s_last), "press %s", action);
++    return s_refusal;
++}
++
++static void describe(char *json, size_t size)
++{
++    (void)snprintf(json, size, "{\"phase\":\"idle\",\"button\":null,\"found\":[]}");
++}
++
++static void expect(const jetkvm_control_context_t *context, const char *call, const char *answer)
++{
++    char request[256], expected[256], actual[2048];
++    size_t length = 0;
++    (void)snprintf(request, sizeof(request), "{\"jsonrpc\":\"2.0\",%s,\"id\":7}", call);
++    (void)snprintf(expected, sizeof(expected), "{\"jsonrpc\":\"2.0\",\"id\":7,%s}", answer);
++    assert(jetkvm_control_handle_rpc_with_context(context, (const uint8_t *)request, strlen(request), actual,
++                                                  sizeof(actual), &length) == JETKVM_CONTROL_RESPONSE_READY);
++    if (strcmp(actual, expected) != 0) fprintf(stderr, "\nfor %s\n  actual:   %s\n  expected: %s\n", request, actual, expected);
++    assert(strcmp(actual, expected) == 0);
++}
++
++void test_power_button(void)
++{
++    const jetkvm_control_context_t context = {
++        .power_button = { .shown = shown, .show = show, .search = search, .pair = pair, .press = press, .describe = describe },
++    };
++    /* Without these two the browser has no menu entry for the panel. */
++    expect(&context, "\"method\":\"getDeviceCapabilities\"", "\"result\":[\"extensions\",\"power_button\"]");
++    expect(&context, "\"method\":\"getActiveExtension\"", "\"result\":\"\"");
++    expect(&context, "\"method\":\"setActiveExtension\",\"params\":{\"extensionId\":\"atx-power\"}", "\"result\":null");
++    expect(&context, "\"method\":\"getActiveExtension\"", "\"result\":\"atx-power\"");
++    expect(&context, "\"method\":\"setActiveExtension\",\"params\":{\"extensionId\":\"dc-power\"}",
++           "\"error\":{\"code\":-32603,\"message\":\"Internal error\",\"data\":\"This device has only the power button\"}");
++    assert(s_shown);
++    expect(&context, "\"method\":\"setActiveExtension\",\"params\":{\"extensionId\":\"\"}", "\"result\":null");
++    assert(!s_shown);
++    expect(&context, "\"method\":\"getPowerButton\"", "\"result\":{\"phase\":\"idle\",\"button\":null,\"found\":[]}");
++    expect(&context, "\"method\":\"getATXState\"", "\"result\":{\"power\":false,\"hdd\":false}");
++    expect(&context, "\"method\":\"searchPowerButton\",\"params\":{}", "\"result\":null");
++    assert(strcmp(s_last, "search") == 0);
++    expect(&context, "\"method\":\"pairPowerButton\",\"params\":{\"id\":\"D0:00:00:00:4A:20\"}", "\"result\":null");
++    assert(strcmp(s_last, "pair D0:00:00:00:4A:20") == 0);
++    expect(&context, "\"method\":\"setATXPowerAction\",\"params\":{\"action\":\"power-long\"}", "\"result\":null");
++    assert(strcmp(s_last, "press power-long") == 0);
++    s_last[0] = '\0';
++    expect(&context, "\"method\":\"setATXPowerAction\",\"params\":{\"action\":7}",
++           "\"error\":{\"code\":-32602,\"message\":\"Invalid params\",\"data\":\"action expected\"}");
++    assert(s_last[0] == '\0');
++    s_refusal = "Busy";
++    expect(&context, "\"method\":\"setATXPowerAction\",\"params\":{\"action\":\"power-short\"}",
++           "\"error\":{\"code\":-32603,\"message\":\"Internal error\",\"data\":\"Busy\"}");
++    s_refusal = NULL;
++    puts("Power button RPCs: OK");
++}
+diff --git a/components/device_api/device_contract.c b/components/device_api/device_contract.c
+index 8b2994f..1383983 100644
+--- a/components/device_api/device_contract.c
++++ b/components/device_api/device_contract.c
+@@ -50,7 +50,7 @@
+       "\"virtualMediaHttp\":%s," \
+       "\"terminal\":false," \
+       "\"serial\":false," \
+-      "\"extensions\":false," \
++      "\"extensions\":%s," \
+       "\"usbConfiguration\":%s," \
+       "\"reboot\":%s," \
+       "\"ota\":%s," \
+@@ -73,6 +73,7 @@ static bool s_usb_wake_available;
+ static bool s_usb_configuration_available;
+ static bool s_reboot_available;
+ static bool s_wake_on_lan_available;
++static bool s_power_button_available;
+ static bool s_edid_control_available;
+ static bool s_host_display_idle_control_available;
+ static bool s_video_sleep_control_available;
+@@ -163,6 +164,11 @@ bool p4_device_reboot_available(void)
+     return __atomic_load_n(&s_reboot_available, __ATOMIC_ACQUIRE);
+ }
+ 
++void p4_device_set_power_button_available(bool available)
++{
++    __atomic_store_n(&s_power_button_available, available, __ATOMIC_RELEASE);
++}
++
+ void p4_device_set_wake_on_lan_available(bool available)
+ {
+     __atomic_store_n(&s_wake_on_lan_available, available, __ATOMIC_RELEASE);
+@@ -335,6 +341,7 @@ bool p4_device_capabilities_json_copy(char *output, size_t output_capacity)
+         p4_device_mouse_jiggler_available() ? "true" : "false",
+         p4_device_usb_wake_available() ? "true" : "false",
+         p4_device_virtual_media_http_available() ? "true" : "false",
++        __atomic_load_n(&s_power_button_available, __ATOMIC_ACQUIRE) ? "true" : "false",
+         p4_device_usb_configuration_available() ? "true" : "false",
+         p4_device_reboot_available() ? "true" : "false",
+         p4_device_ota_available() ? "true" : "false",
+diff --git a/components/device_api/include/device_contract.h b/components/device_api/include/device_contract.h
+index 6191c7e..ca4d082 100644
+--- a/components/device_api/include/device_contract.h
++++ b/components/device_api/include/device_contract.h
+@@ -44,6 +44,8 @@ void p4_device_set_reboot_available(bool available);
+ bool p4_device_reboot_available(void);
+ /** Advertise saved-target WOL RPCs only after their NVS store initializes. */
+ void p4_device_set_wake_on_lan_available(bool available);
++/** Advertise the power button panel on boards with Bluetooth. */
++void p4_device_set_power_button_available(bool available);
+ bool p4_device_wake_on_lan_available(void);
+ /** Advertise safe EDID presets after their command boundary is initialized. */
+ void p4_device_set_edid_control_available(bool available);
+diff --git a/components/jetkvm_c5_wifi/include/jetkvm_c5_wifi.h b/components/jetkvm_c5_wifi/include/jetkvm_c5_wifi.h
+index b6fe086..82c47b4 100644
+--- a/components/jetkvm_c5_wifi/include/jetkvm_c5_wifi.h
++++ b/components/jetkvm_c5_wifi/include/jetkvm_c5_wifi.h
+@@ -6,6 +6,10 @@
+ /* Provision the ESP32-C5, start ESP-Hosted/SDIO and leave Wi-Fi running. */
+ esp_err_t jetkvm_c5_wifi_start(void);
+ 
++/* Bluetooth for the power button. Fails while Wi-Fi setup uses it. */
++esp_err_t jetkvm_c5_wifi_bt_acquire(void);
++void jetkvm_c5_wifi_bt_release(void);
++
+ /* Cached state; changing the band reconnects asynchronously after the RPC reply. */
+ bool jetkvm_c5_wifi_get_settings(jetkvm_wifi_settings_t *settings, void *ctx);
+ const char *jetkvm_c5_wifi_set_band(jetkvm_wifi_band_t band, void *ctx);
+diff --git a/components/jetkvm_c5_wifi/jetkvm_c5_wifi.c b/components/jetkvm_c5_wifi/jetkvm_c5_wifi.c
+index fb0cfa3..1c69f72 100644
+--- a/components/jetkvm_c5_wifi/jetkvm_c5_wifi.c
++++ b/components/jetkvm_c5_wifi/jetkvm_c5_wifi.c
+@@ -22,6 +22,7 @@
+ #include "esp_log.h"
+ #include "esp_netif.h"
+ #include "esp_random.h"
++#include "esp_system.h"
+ #include "esp_wifi.h"
+ #include "freertos/FreeRTOS.h"
+ #include "freertos/idf_additions.h"
+@@ -58,6 +59,7 @@
+ #define C5_PROV_CONNECT_ATTEMPTS 5U
+ #define C5_PROV_NAME_CAPACITY 16U
+ #define C5_STATUS_UPDATE_MS 10000U
++#define C5_SILENT_ANSWERS_MAX 4U
+ #define C5_STATUS_TASK_STACK_BYTES (16U * 1024U)
+ #define C5_STATUS_TASK_CORE 0
+ /* The connection task writes NVS, so its stack must be in internal RAM. */
+@@ -187,8 +189,6 @@ static bool s_wifi_started;
+ static bool s_c5_wifi_ready;
+ static bool s_provisioning_manager_initialized;
+ static bool s_provisioning_active;
+-static bool s_bt_controller_initialized;
+-static bool s_bt_controller_enabled;
+ /* The factory MAC that the station took this boot (jetkvm_mac_address.h);
+  * the BLE controller takes it too. */
+ static bool s_factory_mac_in_use;
+@@ -872,26 +872,53 @@ cleanup:
+     return result;
+ }
+ 
+-static void c5_stop_bt_controller(void)
++/* Bluetooth has one user at a time: Wi-Fi setup or the power button. Neither
++ * may switch it off under the other. */
++typedef enum { BT_FREE, BT_WIFI_SETUP, BT_POWER_BUTTON, BT_CLOSING } bt_owner_t;
++static bt_owner_t s_bt_owner;
++
++static void c5_stop_bt_controller(bt_owner_t owner)
+ {
+-    if (s_bt_controller_enabled) {
+-        esp_err_t error = esp_hosted_bt_controller_disable();
+-        if (error != ESP_OK) {
+-            ESP_LOGW(TAG, "C5 BLE controller disable failed: %s",
+-                     esp_err_to_name(error));
+-        } else {
+-            s_bt_controller_enabled = false;
+-        }
++    if (!__atomic_compare_exchange_n(&s_bt_owner, &owner, BT_CLOSING, false,
++                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++        return;
+     }
+-    if (s_bt_controller_initialized && !s_bt_controller_enabled) {
+-        esp_err_t error = esp_hosted_bt_controller_deinit(false);
+-        if (error != ESP_OK) {
+-            ESP_LOGW(TAG, "C5 BLE controller deinit failed: %s",
+-                     esp_err_to_name(error));
+-        } else {
+-            s_bt_controller_initialized = false;
+-        }
++    esp_err_t error = esp_hosted_bt_controller_disable();
++    if (error != ESP_OK) {
++        ESP_LOGW(TAG, "C5 BLE controller disable failed: %s",
++                 esp_err_to_name(error));
++    }
++    error = esp_hosted_bt_controller_deinit(false);
++    if (error != ESP_OK) {
++        ESP_LOGW(TAG, "C5 BLE controller deinit failed: %s",
++                 esp_err_to_name(error));
+     }
++    __atomic_store_n(&s_bt_owner, BT_FREE, __ATOMIC_RELEASE);
++}
++
++static esp_err_t c5_start_bt_controller(bt_owner_t owner)
++{
++    bt_owner_t expected = BT_FREE;
++    if (!__atomic_compare_exchange_n(&s_bt_owner, &expected, owner, false,
++                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++        return ESP_ERR_INVALID_STATE;
++    }
++    esp_err_t error = esp_hosted_bt_controller_init();
++    if (error != ESP_OK) {
++        /* A lost answer may have left the C5 half on: put it back first. */
++        (void)esp_hosted_bt_controller_disable();
++        (void)esp_hosted_bt_controller_deinit(false);
++        error = esp_hosted_bt_controller_init();
++    }
++    if (error == ESP_OK) {
++        error = esp_hosted_bt_controller_enable();
++    }
++    if (error != ESP_OK) {
++        ESP_LOGE(TAG, "C5 BLE controller start failed: %s",
++                 esp_err_to_name(error));
++        c5_stop_bt_controller(owner);
++    }
++    return error;
+ }
+ 
+ /* Firmware before the saved-network list (0.5.6 and older) reads one
+@@ -1326,7 +1353,7 @@ static void c5_wifi_event_handler(void *argument, esp_event_base_t event_base,
+             } else {
+                 s_provisioning_manager_initialized = false;
+             }
+-            c5_stop_bt_controller();
++            c5_stop_bt_controller(BT_WIFI_SETUP);
+             c5_conn_notify(C5_NOTIFY_PROV_END);
+             break;
+         }
+@@ -1499,6 +1526,18 @@ void jetkvm_c5_wifi_pause_link_details(bool paused)
+     }
+ }
+ 
++/* Restarts the KVM when its radio chip has given no answer for about a minute.
++ * That chip has hung or restarted alone then, and the KVM would stay off the
++ * network until somebody pulls the plug. */
++static void c5_watch_radio_chip(esp_err_t answer)
++{
++    static unsigned silent;
++    silent = answer == ESP_FAIL ? silent + 1U : 0U;
++    if (silent >= C5_SILENT_ANSWERS_MAX) {
++        esp_system_abort("the radio chip does not answer");
++    }
++}
++
+ static void c5_refresh_link_details(void)
+ {
+     static uint8_t last_channel;
+@@ -1506,14 +1545,15 @@ static void c5_refresh_link_details(void)
+         __atomic_load_n(&s_link_details_paused, __ATOMIC_ACQUIRE)) {
+         return;
+     }
++
++    wifi_ap_record_t access_point = {0};
++    const esp_err_t answer = esp_wifi_sta_get_ap_info(&access_point);
++    c5_watch_radio_chip(answer);
+     if (!__atomic_load_n(&s_station_connected, __ATOMIC_ACQUIRE)) {
+         last_channel = 0;
+         return;
+     }
+-
+-    wifi_ap_record_t access_point = {0};
+-    if (esp_wifi_sta_get_ap_info(&access_point) != ESP_OK ||
+-        !__atomic_load_n(&s_station_connected, __ATOMIC_ACQUIRE)) {
++    if (answer != ESP_OK) {
+         return;
+     }
+     portENTER_CRITICAL(&s_settings_lock);
+@@ -1669,6 +1709,19 @@ static int c5_gap_event_listener(struct ble_gap_event *event, void *arg)
+     return 0;
+ }
+ 
++esp_err_t jetkvm_c5_wifi_bt_acquire(void)
++{
++    if (!s_c5_wifi_ready || __atomic_load_n(&s_provisioning_active, __ATOMIC_ACQUIRE)) {
++        return ESP_ERR_INVALID_STATE;
++    }
++    return c5_start_bt_controller(BT_POWER_BUTTON);
++}
++
++void jetkvm_c5_wifi_bt_release(void)
++{
++    c5_stop_bt_controller(BT_POWER_BUTTON);
++}
++
+ static esp_err_t c5_start_ble_provisioning(void)
+ {
+     s_pending_station_config_valid = false;
+@@ -1682,27 +1735,15 @@ static esp_err_t c5_start_ble_provisioning(void)
+                      esp_err_to_name(mac_error));
+         }
+     }
+-    esp_err_t error = esp_hosted_bt_controller_init();
+-    if (error != ESP_OK) {
+-        ESP_LOGE(TAG, "C5 BLE controller init failed: %s",
+-                 esp_err_to_name(error));
+-        return error;
+-    }
+-    s_bt_controller_initialized = true;
+-
+-    error = esp_hosted_bt_controller_enable();
++    esp_err_t error = c5_start_bt_controller(BT_WIFI_SETUP);
+     if (error != ESP_OK) {
+-        ESP_LOGE(TAG, "C5 BLE controller enable failed: %s",
+-                 esp_err_to_name(error));
+-        c5_stop_bt_controller();
+         return error;
+     }
+-    s_bt_controller_enabled = true;
+ 
+     uint8_t mac[6] = {0};
+     error = esp_wifi_get_mac(WIFI_IF_STA, mac);
+     if (error != ESP_OK) {
+-        c5_stop_bt_controller();
++        c5_stop_bt_controller(BT_WIFI_SETUP);
+         return error;
+     }
+     (void)snprintf(s_provisioning_name, sizeof(s_provisioning_name),
+@@ -1734,7 +1775,7 @@ static esp_err_t c5_start_ble_provisioning(void)
+         c5_pop_forget();
+         ESP_LOGE(TAG, "BLE provisioning service start failed: %s",
+                  esp_err_to_name(error));
+-        c5_stop_bt_controller();
++        c5_stop_bt_controller(BT_WIFI_SETUP);
+         return error;
+     }
+     s_wifi_started = true;
+@@ -2508,7 +2549,7 @@ static esp_err_t c5_prov_start(void)
+     if (error != ESP_OK) {
+         /* Deinit also stops a service that started. */
+         if (network_prov_mgr_deinit() == ESP_OK) s_provisioning_manager_initialized = false;
+-        c5_stop_bt_controller();
++        c5_stop_bt_controller(BT_WIFI_SETUP);
+         jetkvm_board_network_set_wifi_setup(false, NULL);
+     }
+     return error;
+@@ -3599,6 +3640,10 @@ static esp_err_t c5_wifi_start_impl(void)
+         goto cleanup;
+     }
+ 
++    /* It also watches whether the radio chip answers. Not only from the first
++     * address on: that never comes when the chip hangs before it. */
++    c5_start_or_wake_status_task();
++
+     /* The task scans, joins the strongest saved network and starts BLE
+      * setup when none connects. An empty list goes straight to BLE setup.
+      * Its stack is in LP (RTC) RAM, which is slow but stays usable while an
+@@ -3623,7 +3668,7 @@ cleanup:
+         s_provisioning_manager_initialized = false;
+     }
+     s_provisioning_active = false;
+-    c5_stop_bt_controller();
++    c5_stop_bt_controller(BT_WIFI_SETUP);
+     if (s_wifi_started) {
+         (void)esp_wifi_stop();
+         s_wifi_started = false;
+diff --git a/components/jetkvm_c5_wifi/tests/test_factory_mac_static.py b/components/jetkvm_c5_wifi/tests/test_factory_mac_static.py
+index fa79ac7..c4c9d7f 100644
+--- a/components/jetkvm_c5_wifi/tests/test_factory_mac_static.py
++++ b/components/jetkvm_c5_wifi/tests/test_factory_mac_static.py
+@@ -18,7 +18,7 @@ assert "esp_wifi_start()" not in after
+ helper = source[source.index("static esp_err_t c5_station_start("):source.index("static esp_err_t c5_apply_band(")]
+ assert helper.index("esp_wifi_set_mac(WIFI_IF_STA, s_factory_mac)") < helper.index("esp_wifi_start()")
+ ble = source[source.index("static esp_err_t c5_start_ble_provisioning("):]
+-assert ble.index("esp_hosted_iface_mac_addr_set(") < ble.index("esp_hosted_bt_controller_init()")
++assert ble.index("esp_hosted_iface_mac_addr_set(") < ble.index("c5_start_bt_controller(")
+ # The setup name and the setup page read the station MAC, so both follow it.
+ assert '"JetKVM_%02X%02X%02X"' in source
+ print("C5 factory MAC before esp_wifi_start and the BLE controller init: PASS")
+diff --git a/components/jetkvm_c5_wifi/tests/test_link_details_refresh.py b/components/jetkvm_c5_wifi/tests/test_link_details_refresh.py
+index b1e6724..df69e99 100644
+--- a/components/jetkvm_c5_wifi/tests/test_link_details_refresh.py
++++ b/components/jetkvm_c5_wifi/tests/test_link_details_refresh.py
+@@ -34,6 +34,8 @@ typedef int BaseType_t;
+ typedef uint32_t TickType_t;
+ typedef void *TaskHandle_t;
+ #define ESP_OK 0
++#define ESP_FAIL -1
++#define ESP_ERR_WIFI_NOT_CONNECT 0x300f
+ #define pdPASS 1
+ #define pdTRUE 1
+ #define tskIDLE_PRIORITY 0
+@@ -53,7 +55,8 @@ static int s_settings_lock;
+ static bool s_scan_active, s_station_connected = true, s_link_details_paused;
+ static TaskHandle_t s_status_task;
+ static int task_object;
+-static int reads, details, wakes, creations, waits;
++static int reads, details, wakes, creations, waits, restarts;
++static esp_err_t answer;
+ static TickType_t last_timeout;
+ static uint32_t last_clear;
+ static int waits_before_stop;
+@@ -65,7 +68,7 @@ static esp_err_t esp_wifi_sta_get_ap_info(wifi_ap_record_t *ap)
+     memset(ap, 0, sizeof(*ap));
+     ap->primary = 36;
+     ap->rssi = -50;
+-    return ESP_OK;
++    return answer;
+ }
+ static esp_err_t esp_wifi_get_max_tx_power(int8_t *power) {*power = 0;return ESP_OK;}
+ static const char *esp_err_to_name(esp_err_t e) {(void)e;return "ok";}
+@@ -97,6 +100,7 @@ static BaseType_t xTaskCreatePinnedToCoreWithCaps(void (*code)(void *), const ch
+     *handle = &task_object;
+     return pdPASS;
+ }
++static void esp_system_abort(const char *why) {(void)why; ++restarts;}
+ static void c5_refresh_link_details_soon(void);
+ '''
+ 
+@@ -129,14 +133,30 @@ int main(void)
+     assert(waits == 3 && reads == 3);
+     assert(last_clear == pdTRUE);
+     assert(last_timeout == pdMS_TO_TICKS(10000U));
++
++    /* Only a radio chip that says nothing at all, four times in a row, makes the KVM restart. */
++    answer = ESP_ERR_WIFI_NOT_CONNECT;
++    s_station_connected = false;
++    for (int i = 0; i < 10; ++i) c5_refresh_link_details();
++    answer = ESP_FAIL;
++    for (int i = 0; i < 3; ++i) c5_refresh_link_details();
++    answer = ESP_OK;
++    c5_refresh_link_details();
++    answer = ESP_FAIL;
++    for (int i = 0; i < 3; ++i) c5_refresh_link_details();
++    assert(restarts == 0);
++    c5_refresh_link_details();
++    assert(restarts == 1);
+     return 0;
+ }
+ '''
+ 
+ program = (stub
+            + define('C5_STATUS_UPDATE_MS')
++           + define('C5_SILENT_ANSWERS_MAX')
+            + function('static void c5_refresh_link_details_soon(void)')
+            + function('void jetkvm_c5_wifi_pause_link_details(bool paused)')
++           + function('static void c5_watch_radio_chip(esp_err_t answer)')
+            + function('static void c5_refresh_link_details(void)')
+            + function('static void c5_status_task(void *argument)')
+            + function('static void c5_start_or_wake_status_task(void)')
+diff --git a/components/jetkvm_factory_reset/tests/test_boot_recovery.py b/components/jetkvm_factory_reset/tests/test_boot_recovery.py
+index 68ec4f5..08194a4 100644
+--- a/components/jetkvm_factory_reset/tests/test_boot_recovery.py
++++ b/components/jetkvm_factory_reset/tests/test_boot_recovery.py
+@@ -40,7 +40,8 @@ static int jetkvm_board_network_screen_start(void) {
+     return screen_error;
+ }
+ #if JETKVM_BOARD_WIFI
+-static int radio_error, wifi_setup_handlers, wifi_access_point_handlers;
++static int radio_error, radio_retries, wifi_setup_handlers, wifi_access_point_handlers;
++static void restart_without_radio_chip(void) { ++radio_retries; }
+ static int jetkvm_c5_wifi_start(void) {
+     assert(screen_calls > 0);
+     /* A normal boot turns the port off before the radio start can wait; a
+@@ -74,6 +75,8 @@ int main(void) {
+ #if JETKVM_BOARD_WIFI
+     radio_error=1;boot();assert(radio_calls==1&&!continued&&pending&&!wifi_setup_handlers);
+     assert(!wifi_access_point_handlers);
++    /* It tries again by itself, also in the middle of a reset. */
++    assert(radio_retries==1);
+     radio_error=0;
+ #endif
+     commit_error=1;boot();assert(!continued&&pending);
+@@ -83,6 +86,8 @@ int main(void) {
+      * radio has started. */
+     assert(wifi_setup_handlers==1);
+     assert(wifi_access_point_handlers==1);
++    /* Once for the radio, once for the reset that could not be finished. */
++    assert(radio_retries==2);
+ #endif
+     /* Normal boots show the logo too; display failure must not stop boot. */
+     int previous_screen_calls=screen_calls;
+diff --git a/components/jetkvm_ota/jetkvm_ota.c b/components/jetkvm_ota/jetkvm_ota.c
+index 39e7260..f3c5425 100644
+--- a/components/jetkvm_ota/jetkvm_ota.c
++++ b/components/jetkvm_ota/jetkvm_ota.c
+@@ -179,7 +179,7 @@ static void config_defaults(jetkvm_ota_config_t *config)
+     memset(config, 0, sizeof(*config));
+     (void)snprintf(config->update_api_url, sizeof(config->update_api_url),
+                    "%s", JETKVM_OTA_DEFAULT_API_URL);
+-    config->auto_update_enabled = true;
++    config->auto_update_enabled = false; /* see jetkvm_ota_start */
+ }
+ 
+ static esp_err_t config_load(jetkvm_ota_config_t *config)
+@@ -1057,6 +1057,9 @@ esp_err_t jetkvm_ota_start(const jetkvm_ota_hooks_t *hooks)
+         return ESP_ERR_NO_MEM;
+     }
+     esp_err_t err = config_load(&s_ota.config);
++    /* JetKVM's own firmware has no power button. An automatic update, the
++     * default there, would take it away while nobody is near the computer. */
++    s_ota.config.auto_update_enabled = false;
+     if (err != ESP_OK) {
+         ESP_LOGW(TAG, "OTA config load failed (%s); using defaults",
+                  esp_err_to_name(err));
+@@ -1138,6 +1141,9 @@ esp_err_t jetkvm_ota_set_auto_update(bool enabled)
+     if (s_ota.lock == NULL) {
+         return ESP_ERR_INVALID_STATE;
+     }
++    if (enabled) {
++        return ESP_ERR_NOT_SUPPORTED; /* see jetkvm_ota_start */
++    }
+     xSemaphoreTake(s_ota.lock, portMAX_DELAY);
+     s_ota.config.auto_update_enabled = enabled;
+     s_ota.next_auto_update_us =
+diff --git a/components/jetkvm_ota/tests/run_host_test.sh b/components/jetkvm_ota/tests/run_host_test.sh
+index 3bf6489..e0d0f05 100755
+--- a/components/jetkvm_ota/tests/run_host_test.sh
++++ b/components/jetkvm_ota/tests/run_host_test.sh
+@@ -38,3 +38,5 @@ cc -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -pedantic -g \
+   "$objects/monocypher.o" "$objects/monocypher-ed25519.o" \
+   -lcrypto -o "$binary"
+ "$binary"
++
++python3 "$component/tests/test_auto_update_off.py"
+diff --git a/components/jetkvm_ota/tests/test_auto_update_off.py b/components/jetkvm_ota/tests/test_auto_update_off.py
+new file mode 100644
+index 0000000..d9bfc1f
+--- /dev/null
++++ b/components/jetkvm_ota/tests/test_auto_update_off.py
+@@ -0,0 +1,47 @@
++#!/usr/bin/env python3
++"""Automatic updates stay off: JetKVM's own firmware would take the power button away."""
++from pathlib import Path
++import subprocess
++import tempfile
++
++source = (Path(__file__).resolve().parents[1] / "jetkvm_ota.c").read_text()
++
++# A setting saved by JetKVM's own firmware is overruled before the task starts.
++start = source[source.index("esp_err_t jetkvm_ota_start("):]
++off = start.index("s_ota.config.auto_update_enabled = false;")
++assert start.index("config_load(&s_ota.config)") < off < start.index("xTaskCreatePinnedToCore(ota_task")
++
++setter = source[source.index("esp_err_t jetkvm_ota_set_auto_update("):source.index("esp_err_t jetkvm_ota_set_include_prerelease(")]
++program = r'''
++#include <assert.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++typedef int esp_err_t;
++#define ESP_OK 0
++#define ESP_ERR_INVALID_STATE 1
++#define ESP_ERR_NOT_SUPPORTED 2
++#define OTA_AUTO_UPDATE_INTERVAL_US 5
++#define portMAX_DELAY 0
++#define xSemaphoreTake(lock, wait) ((void)0)
++#define xSemaphoreGive(lock) ((void)0)
++static struct { void *lock; int64_t next_auto_update_us; struct { bool auto_update_enabled; } config; } s_ota;
++static int saves;
++static int64_t esp_timer_get_time(void) { return 0; }
++static esp_err_t persist_config(void) { ++saves; return ESP_OK; }
++''' + setter + r'''
++int main(void) {
++    assert(jetkvm_ota_set_auto_update(false) == ESP_ERR_INVALID_STATE);
++    s_ota.lock = &s_ota;
++    assert(jetkvm_ota_set_auto_update(true) != ESP_OK);
++    assert(!s_ota.config.auto_update_enabled && saves == 0);
++    assert(jetkvm_ota_set_auto_update(false) == ESP_OK);
++    assert(!s_ota.config.auto_update_enabled && saves == 1);
++    puts("automatic updates cannot be switched on: PASS");
++}
++'''
++with tempfile.TemporaryDirectory() as directory:
++    path = Path(directory)
++    (path / "test.c").write_text(program)
++    subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", str(path / "test.c"), "-o", str(path / "test")], check=True)
++    subprocess.run([str(path / "test")], check=True)
+diff --git a/components/webrtc_transport/CMakeLists.txt b/components/webrtc_transport/CMakeLists.txt
+index e63d083..7cedba6 100644
+--- a/components/webrtc_transport/CMakeLists.txt
++++ b/components/webrtc_transport/CMakeLists.txt
+@@ -22,7 +22,7 @@ idf_component_register(
+              jetkvm_factory_reset cloud_signaling control_protocol device_api jetkvm_cloud_registration espressif__cjson espressif__esp_libsrtp
+              esp_peer jetkvm_device_state jetkvm_ethernet_stats jetkvm_hid_input jetkvm_hid_profiles jetkvm_memory_policy jetkvm_timing_log
+              jetkvm_audio jetkvm_camera jetkvm_screen jetkvm_settings jetkvm_network_settings jetkvm_c5_wifi jetkvm_usb_service jetkvm_video_quality
+-             jetkvm_ota jetkvm_virtual_media jetkvm_virtual_media_http jetkvm_wol web_app jetkvm_api jetkvm_video
++             jetkvm_ota jetkvm_virtual_media jetkvm_virtual_media_http jetkvm_wol jetkvm_power_button web_app jetkvm_api jetkvm_video
+     LDFRAGMENTS "linker.lf"
+     PRIV_REQUIRES esp_mm jetkvm_board_config jetkvm_flash_read_mode jetkvm_memory_owners
+ )
+@@ -42,6 +42,9 @@ add_custom_target(webrtc_transport_acceptance_page DEPENDS "${ACCEPTANCE_PAGE_GZ
+ target_add_binary_data(${COMPONENT_LIB} "${ACCEPTANCE_PAGE_GZ}" BINARY)
+ add_dependencies(${COMPONENT_LIB} webrtc_transport_acceptance_page)
+ 
++if(JETKVM_BOARD_VARIANT STREQUAL "wifi")
++    target_compile_definitions(${COMPONENT_LIB} PRIVATE JETKVM_BOARD_WIFI_BUTTON=1)
++endif()
+ target_compile_definitions(${COMPONENT_LIB} PRIVATE
+     JETKVM_HTTP_SERVER_TASK_PRIORITY=${JETKVM_HTTP_SERVER_TASK_PRIORITY}
+ )
+diff --git a/components/webrtc_transport/tests/rpc_worker/run_host_test.sh b/components/webrtc_transport/tests/rpc_worker/run_host_test.sh
+index b495cdf..ffb7894 100755
+--- a/components/webrtc_transport/tests/rpc_worker/run_host_test.sh
++++ b/components/webrtc_transport/tests/rpc_worker/run_host_test.sh
+@@ -40,7 +40,7 @@ cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined "${includes[@]}"
+   "$control/rpc_network.c" "$control/rpc_display_settings.c" "$control/rpc_usb.c" \
+   "$control/rpc_wol.c" "$control/rpc_system.c" "$control/rpc_ota.c" \
+   "$control/rpc_tls.c" "$control/rpc_extra_hostnames.c" "$control/rpc_session_timeout.c" "$control/rpc_tailscale.c" "$control/rpc_local_access.c" "$control/rpc_wireguard.c" "$control/rpc_mqtt.c" "$control/rpc_macros.c" "$control/keyboard_macro_hid.c" \
+-  "$control/rpc_virtual_media.c" "$control/rpc_os_services.c" "$control/rpc_api_access.c" "$control/keyboard_layouts.c" \
++  "$control/rpc_virtual_media.c" "$control/rpc_power.c" "$control/rpc_os_services.c" "$control/rpc_api_access.c" "$control/keyboard_layouts.c" \
+   "$root/components/jetkvm_cloud_config/jetkvm_cloud_config_core.c" \
+   "$cjson/cJSON.c" -lm -o "$out/kvm-mini-rpc-worker-media-test"
+ "$out/kvm-mini-rpc-worker-media-test"
+diff --git a/components/webrtc_transport/webrtc_data_channels.c b/components/webrtc_transport/webrtc_data_channels.c
+index a47a7e0..999f9a0 100644
+--- a/components/webrtc_transport/webrtc_data_channels.c
++++ b/components/webrtc_transport/webrtc_data_channels.c
+@@ -1,3 +1,4 @@
++#include "jetkvm_power_button.h"
+ #include "jetkvm_board_config.h"
+ #include "jetkvm_factory_reset.h"
+ #include "jetkvm_access.h"
+@@ -725,6 +726,14 @@ static void set_capability_providers(jetkvm_control_context_t *context)
+     context->get_network_settings = jetkvm_network_settings_get;
+     context->set_network_settings = jetkvm_network_settings_set;
+     context->network_ipv6 = jetkvm_network_settings_ipv6_supported();
++#if JETKVM_BOARD_WIFI_BUTTON
++    context->power_button.shown = jetkvm_power_button_shown;
++    context->power_button.show = jetkvm_power_button_show;
++    context->power_button.search = jetkvm_power_button_search;
++    context->power_button.pair = jetkvm_power_button_pair;
++    context->power_button.press = jetkvm_power_button_press;
++    context->power_button.describe = jetkvm_power_button_describe;
++#endif
+ }
+ 
+ /* The buffers that a control context points into. */
+diff --git a/docs/api.md b/docs/api.md
+index d15d097..8352bbb 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -208,7 +208,7 @@ components/jetkvm_api/tests/test_api_reference.py --update
+ 
+ ### Admin
+ 
+-`checkUpdateComponents`, `connectWifiNetwork`, `deleteStorageFile`, `deregisterDevice`, `downloadToStorage`, `factoryReset`, `formatStorage`, `getAudioConfig`, `getAutoUpdateState`, `getBacklightSettings`, `getCameraState`, `getDevChannelState`, `getDisplayRotation`, `getDisplaySchedule`, `getDisplayScheduleTimezones`, `getEDID`, `getEDIDPresets`, `getExtraHostnames`, `getForce1080p60Capture`, `getHostDisplayIdleMode`, `getJigglerConfig`, `getKeyboardLayoutData`, `getKeyboardLayouts`, `getLocalAuthSessionTimeout`, `getMacAddressSettings`, `getMicrophoneState`, `getMqttSettings`, `getMqttStatus`, `getNetworkSettings`, `getNetworkState`, `getOsServicesSettings`, `getPublicIPAddresses`, `getStorageState`, `getStreamQualityFactor`, `getSupportedVideoCodecs`, `getTailscaleConfig`, `getTailscaleControlURL`, `getTailscaleStatus`, `getTimezones`, `getTLSState`, `getUpdateApiUrl`, `getUpdateStatus`, `getUsbConfig`, `getUsbDebuggingState`, `getUsbDevices`, `getUsbPointerType`, `getVideoCodecPreference`, `getVideoLogStatus`, `getVideoSleepMode`, `getWifiAccessPoint`, `getWifiSettings`, `getWireguardSettings`, `getWireguardStatus`, `guestFileDrop`, `guestUpdateStart`, `isUpdatePending`, `logoutTailscale`, `parseWireguardConfig`, `reboot`, `removeWifiNetwork`, `renewDHCPLease`, `saveWifiNetwork`, `scanWifiNetworks`, `setAudioConfig`, `setAutoUpdateState`, `setBacklightSettings`, `setCloudUrl`, `setDevChannelState`, `setDisplayRotation`, `setDisplaySchedule`, `setEDID`, `setExtraHostnames`, `setForce1080p60Capture`, `setHostDisplayIdleMode`, `setJigglerConfig`, `setKeyboardLayout`, `setKeyboardMacros`, `setKeyboardTargetSystem`, `setLocalAuthSessionTimeout`, `setMacAddressSettings`, `setMqttSettings`, `setNetworkSettings`, `setOsServicesSettings`, `setStreamQualityFactor`, `setTailscaleConfig`, `setTailscaleControlURL`, `setTLSState`, `setUpdateApiUrl`, `setUsbConfig`, `setUsbDevices`, `setUsbDeviceState`, `setUsbEmulationState`, `setUsbPointerType`, `setVideoCodecPreference`, `setVideoSleepMode`, `setWakeOnLanDevices`, `setWifiAccessPoint`, `setWifiBand`, `setWireguardSettings`, `startStorageFileUpload`, `testMqttConnection`, `testTfCardOut`, `tryUpdate`, `tryUpdateComponents`
++`checkUpdateComponents`, `connectWifiNetwork`, `deleteStorageFile`, `deregisterDevice`, `downloadToStorage`, `factoryReset`, `formatStorage`, `getActiveExtension`, `getATXState`, `getAudioConfig`, `getAutoUpdateState`, `getBacklightSettings`, `getCameraState`, `getDevChannelState`, `getDisplayRotation`, `getDisplaySchedule`, `getDisplayScheduleTimezones`, `getEDID`, `getEDIDPresets`, `getExtraHostnames`, `getForce1080p60Capture`, `getHostDisplayIdleMode`, `getJigglerConfig`, `getKeyboardLayoutData`, `getKeyboardLayouts`, `getLocalAuthSessionTimeout`, `getMacAddressSettings`, `getMicrophoneState`, `getMqttSettings`, `getMqttStatus`, `getNetworkSettings`, `getNetworkState`, `getOsServicesSettings`, `getPowerButton`, `getPublicIPAddresses`, `getStorageState`, `getStreamQualityFactor`, `getSupportedVideoCodecs`, `getTailscaleConfig`, `getTailscaleControlURL`, `getTailscaleStatus`, `getTimezones`, `getTLSState`, `getUpdateApiUrl`, `getUpdateStatus`, `getUsbConfig`, `getUsbDebuggingState`, `getUsbDevices`, `getUsbPointerType`, `getVideoCodecPreference`, `getVideoLogStatus`, `getVideoSleepMode`, `getWifiAccessPoint`, `getWifiSettings`, `getWireguardSettings`, `getWireguardStatus`, `guestFileDrop`, `guestUpdateStart`, `isUpdatePending`, `logoutTailscale`, `pairPowerButton`, `parseWireguardConfig`, `reboot`, `removeWifiNetwork`, `renewDHCPLease`, `saveWifiNetwork`, `scanWifiNetworks`, `searchPowerButton`, `setActiveExtension`, `setATXPowerAction`, `setAudioConfig`, `setAutoUpdateState`, `setBacklightSettings`, `setCloudUrl`, `setDevChannelState`, `setDisplayRotation`, `setDisplaySchedule`, `setEDID`, `setExtraHostnames`, `setForce1080p60Capture`, `setHostDisplayIdleMode`, `setJigglerConfig`, `setKeyboardLayout`, `setKeyboardMacros`, `setKeyboardTargetSystem`, `setLocalAuthSessionTimeout`, `setMacAddressSettings`, `setMqttSettings`, `setNetworkSettings`, `setOsServicesSettings`, `setStreamQualityFactor`, `setTailscaleConfig`, `setTailscaleControlURL`, `setTLSState`, `setUpdateApiUrl`, `setUsbConfig`, `setUsbDevices`, `setUsbDeviceState`, `setUsbEmulationState`, `setUsbPointerType`, `setVideoCodecPreference`, `setVideoSleepMode`, `setWakeOnLanDevices`, `setWifiAccessPoint`, `setWifiBand`, `setWireguardSettings`, `startStorageFileUpload`, `testMqttConnection`, `testTfCardOut`, `tryUpdate`, `tryUpdateComponents`
+ 
+ ### Web UI only
+ 
+diff --git a/frontend/jetkvm-ui/localization/messages/de.json b/frontend/jetkvm-ui/localization/messages/de.json
+index a72425e..05f0050 100644
+--- a/frontend/jetkvm-ui/localization/messages/de.json
++++ b/frontend/jetkvm-ui/localization/messages/de.json
+@@ -229,7 +229,7 @@
+     "atx_power_control_board_not_responding_hint": "Prüfen Sie das RJ-12-Kabel und die Stromversorgung der Erweiterungsplatine.",
+     "atx_power_control_get_state_error": "ATX-Stromversorgungsstatus konnte nicht abgerufen werden: {error}",
+     "atx_power_control_hdd_led": "Festplatten-LED",
+-    "atx_power_control_hold_hint": "3 Sekunden halten zum Ausschalten erzwingen",
++    "atx_power_control_hold_hint": "3 Sekunden halten erzwingt das Ausschalten",
+     "atx_power_control_long_power_button": "Langes Drücken",
+     "atx_power_control_power_button": "Power-Taste",
+     "atx_power_control_power_led": "Betriebs-LED",
+@@ -539,7 +539,7 @@
+     "extension_usb_serial_console": "Serielle USB-Konsole",
+     "extension_usb_serial_console_open": "Öffnen",
+     "extensions_atx_power_control": "ATX-Stromsteuerung",
+-    "extensions_atx_power_control_description": "Steuern Sie den Energiezustand Ihrer Maschine über die ATX-Energiesteuerung.",
++    "extensions_atx_power_control_description": "Schalte deinen Computer über die ATX-Stromsteuerung ein und aus.",
+     "extensions_dc_power_control": "Gleichstromsteuerung",
+     "extensions_dc_power_control_description": "Steuern Sie Ihre DC-Stromerweiterung",
+     "extensions_popover_extensions": "Erweiterungen",
+@@ -547,6 +547,7 @@
+     "general_auto_update_description": "Installiert neue Versionen, sobald sie erscheinen.",
+     "general_auto_update_description_os_services": "Installiert neue Versionen von JetKVM und von OS Services auf dem Zielcomputer.",
+     "general_auto_update_error": "Automatische Aktualisierung konnte nicht eingestellt werden: {error}",
++    "general_auto_update_power_button": "Immer aus. Ein Update auf die offizielle JetKVM-Firmware würde die Bluetooth-Power-Taste entfernen.",
+     "general_auto_update_title": "Automatische Updates",
+     "general_check_for_stable_updates": "Herabstufung",
+     "general_check_for_updates": "Nach Updates suchen",
+@@ -1312,6 +1313,43 @@
+     "peer_connection_error": "Verbindungsfehler",
+     "peer_connection_failed": "Verbindung fehlgeschlagen",
+     "peer_connection_new": "Verbinden",
++    "power_button_battery": "Batterie {percent} %",
++    "power_button_battery_empty": "Die Batterie des Fingers ist leer, so kann er nicht drücken. Jemand vor Ort muss sie gegen eine neue CR2 tauschen.",
++    "power_button_busy": "Der KVM sucht, koppelt oder drückt gerade. Versuch es noch mal, wenn er fertig ist.",
++    "power_button_factory_reset": "Nutzt dein KVM eine Relais-Platine für die Power-Taste, musst du sie nach dem Werksreset neu koppeln. Dafür muss jemand vor Ort den Knopf auf der Platine halten.",
++    "power_button_finger_refused": "Nicht gedrückt: Der Finger meldet einen Fehler. Teste ihn in der SwitchBot-App, schließ sie und versuch es erneut.",
++    "power_button_found_hold_button": "Halte ihren Knopf 3 Sekunden, bis ihr Licht blinkt.",
++    "power_button_found_switch_mode": "Wird beim Koppeln auf Drücken umgestellt. Der Arm kann sich dabei bewegen.",
++    "power_button_kind_finger": "SwitchBot-Finger",
++    "power_button_kind_relay": "Relais-Platine",
++    "power_button_no_connection": "Der Browser hat die Verbindung zum KVM verloren.",
++    "power_button_none": "Kein Knopf eingerichtet",
++    "power_button_not_pressed": "Nicht gedrückt. Versuch es noch mal. Klappt es wieder nicht, prüfe den Strom der Platine oder die Batterie des Fingers.",
++    "power_button_pair": "Koppeln",
++    "power_button_pairing": "Koppelt…",
++    "power_button_password": "Dieser Finger hat ein Passwort. Entferne es in der SwitchBot-App.",
++    "power_button_pressed": "Gedrückt.",
++    "power_button_pressing": "Drückt…",
++    "power_button_refused": "Die Platine hört nicht mehr auf diesen KVM. Kopple sie neu.",
++    "power_button_replace": "Ersetzen",
++    "power_button_search": "Knopf suchen",
++    "power_button_search_hint_finger": "SwitchBot-Finger: Schließe die SwitchBot-App.",
++    "power_button_search_hint_relay": "Relais-Platine: Halte ihren Knopf 3 Sekunden, bis ihr Licht blinkt.",
++    "power_button_searching": "Sucht 2 Minuten lang…",
++    "power_button_setup_finger_refused": "Koppeln fehlgeschlagen: Der Finger meldet einen Fehler. Teste ihn in der SwitchBot-App, schließ sie und versuch es erneut.",
++    "power_button_setup_hold_button": "Das Licht der Platine blinkt nicht. Halte ihren Knopf 3 Sekunden, bis es blinkt. Ab dann hast du 2 Minuten zum Koppeln.",
++    "power_button_setup_no_bluetooth": "Bluetooth ist im KVM nicht gestartet. Falls die WLAN-Einrichtung noch läuft, schließ sie ab. Dann versuche es noch einmal.",
++    "power_button_setup_not_reached": "Nicht erreicht. Prüfe den Strom und versuche es noch einmal. Beim Finger schließe vorher die SwitchBot-App.",
++    "power_button_setup_not_saved": "Der KVM konnte den Knopf nicht speichern. Starte den KVM neu und versuche es noch einmal.",
++    "power_button_setup_nothing_found": "Nichts gefunden. Platine: Prüfe den Strom. Finger: Schließe die SwitchBot-App. Rücke den KVM näher heran und suche erneut.",
++    "power_button_setup_paired": "Gekoppelt. Die Power-Taste oben drückt jetzt den Einschaltknopf deines Computers.",
++    "power_button_signal_medium": "Mittleres Signal",
++    "power_button_signal_strong": "Starkes Signal",
++    "power_button_signal_weak": "Schwaches Signal",
++    "power_button_unclear": "Unklar, ob gedrückt wurde. Ein zweiter Druck könnte den Computer wieder ausschalten. Prüfe zuerst das Bild des Computers im KVM.",
++    "power_button_update_description": "Die offizielle Firmware von JetKVM hat keine Power-Taste über Bluetooth. Nach dem Update kannst du den Computer von hier aus nicht mehr ein- oder ausschalten. Die Power-Taste bekommst du nur zurück, wenn jemand vor Ort den KVM per Kabel an einen Computer anschließt.",
++    "power_button_update_title": "Dieses Update entfernt die Power-Taste",
++    "power_button_wrong_mode": "Nicht gedrückt: Der Finger steht nicht mehr auf Drücken. Richte ihn neu ein.",
+     "previous": "Vorherige",
+     "public_ip_card_header": "Öffentliche IP-Adressen",
+     "public_ip_card_refresh": "Aktualisieren",
+diff --git a/frontend/jetkvm-ui/localization/messages/en.json b/frontend/jetkvm-ui/localization/messages/en.json
+index 6e2071f..ac83914 100644
+--- a/frontend/jetkvm-ui/localization/messages/en.json
++++ b/frontend/jetkvm-ui/localization/messages/en.json
+@@ -560,6 +560,7 @@
+     "general_auto_update_description": "Installs new versions when they are released.",
+     "general_auto_update_description_os_services": "Installs new versions of JetKVM, and of OS Services on the target computer.",
+     "general_auto_update_error": "Failed to set auto-update: {error}",
++    "general_auto_update_power_button": "Always off. An update to JetKVM's official firmware would remove the Bluetooth power button.",
+     "general_auto_update_title": "Automatic updates",
+     "general_check_for_stable_updates": "Downgrade",
+     "general_check_for_updates": "Check for updates",
+@@ -1339,6 +1340,43 @@
+     "peer_connection_error": "Connection error",
+     "peer_connection_failed": "Connection failed",
+     "peer_connection_new": "Connecting",
++    "power_button_battery": "Battery {percent}%",
++    "power_button_battery_empty": "The finger's battery is empty, so it can't press. Someone on site has to replace it with a new CR2.",
++    "power_button_busy": "The KVM is searching, pairing or pressing right now. Try again when it's done.",
++    "power_button_factory_reset": "If your KVM uses a relay board for the power button, you'll have to pair it again after the factory reset. For that, someone on site has to hold the button on the board.",
++    "power_button_finger_refused": "Not pressed: the finger reported an error. Test it in the SwitchBot app, close the app and try again.",
++    "power_button_found_hold_button": "Hold its button for 3 seconds until its light blinks.",
++    "power_button_found_switch_mode": "Pairing sets it to press. The arm may move.",
++    "power_button_kind_finger": "SwitchBot finger",
++    "power_button_kind_relay": "Relay board",
++    "power_button_no_connection": "The browser lost its connection to the KVM.",
++    "power_button_none": "No power button set up",
++    "power_button_not_pressed": "Not pressed. You can try again right away. If it fails again, check the relay board's power or the finger's battery.",
++    "power_button_pair": "Pair",
++    "power_button_pairing": "Pairing…",
++    "power_button_password": "This finger has a password. Remove it in the SwitchBot app.",
++    "power_button_pressed": "Pressed.",
++    "power_button_pressing": "Pressing…",
++    "power_button_refused": "The relay board no longer accepts this KVM. Pair it again.",
++    "power_button_replace": "Replace",
++    "power_button_search": "Find button",
++    "power_button_search_hint_finger": "SwitchBot finger: close the SwitchBot app.",
++    "power_button_search_hint_relay": "Relay board: hold its button for 3 seconds until its light blinks.",
++    "power_button_searching": "Searching for 2 minutes…",
++    "power_button_setup_finger_refused": "Pairing failed: the finger reported an error. Test it in the SwitchBot app, close the app and try again.",
++    "power_button_setup_hold_button": "The relay board's light isn't blinking. Hold its button for 3 seconds until it blinks. From then, you have 2 minutes to pair.",
++    "power_button_setup_no_bluetooth": "Bluetooth didn't start in the KVM. If its Wi-Fi setup is still running, finish it. Then try again.",
++    "power_button_setup_not_reached": "Couldn't reach it. Check its power and try again. For a finger, close the SwitchBot app first.",
++    "power_button_setup_not_saved": "The KVM couldn't save the button. Restart the KVM and try again.",
++    "power_button_setup_nothing_found": "Nothing found. Relay board: check its power. Finger: close the SwitchBot app. Move the KVM closer and search again.",
++    "power_button_setup_paired": "Paired. The Power button above now presses your computer's power button.",
++    "power_button_signal_medium": "Fair signal",
++    "power_button_signal_strong": "Strong signal",
++    "power_button_signal_weak": "Weak signal",
++    "power_button_unclear": "Not sure it was pressed. A second press could switch the computer off again, so first check its screen in the KVM.",
++    "power_button_update_description": "JetKVM's own firmware doesn't have it. Afterwards, you can no longer switch the computer on or off from here. To get it back, someone on site has to connect the KVM to a computer with a cable.",
++    "power_button_update_title": "This update removes the power button",
++    "power_button_wrong_mode": "Not pressed: the finger is no longer set to press. Set it up again.",
+     "previous": "Previous",
+     "public_ip_card_header": "Public IP addresses",
+     "public_ip_card_refresh": "Refresh",
+diff --git a/frontend/jetkvm-ui/src/components/Button.tsx b/frontend/jetkvm-ui/src/components/Button.tsx
+index a882092..50e060b 100644
+--- a/frontend/jetkvm-ui/src/components/Button.tsx
++++ b/frontend/jetkvm-ui/src/components/Button.tsx
+@@ -63,6 +63,12 @@ export type ButtonPropsType = Pick<
+   | "formNoValidate"
+   | "onMouseLeave"
+   | "onMouseDown"
++  | "onPointerDown"
++  | "onPointerMove"
++  | "onPointerUp"
++  | "onPointerLeave"
++  | "onPointerCancel"
++  | "onContextMenu"
+   | "onMouseUp"
+   | "aria-label"
+   | "aria-pressed"
+@@ -96,6 +102,12 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonPropsType>(
+         aria-busy={busy || undefined}
+         onClick={onClick}
+         onMouseDown={props?.onMouseDown}
++        onPointerDown={props?.onPointerDown}
++        onPointerMove={props?.onPointerMove}
++        onPointerUp={props?.onPointerUp}
++        onPointerLeave={props?.onPointerLeave}
++        onPointerCancel={props?.onPointerCancel}
++        onContextMenu={props?.onContextMenu}
+         onMouseUp={props?.onMouseUp}
+         onMouseLeave={props?.onMouseLeave}
+         id={props.id}
+diff --git a/frontend/jetkvm-ui/src/components/DeviceUpdate.tsx b/frontend/jetkvm-ui/src/components/DeviceUpdate.tsx
+index b25cd3a..345de3e 100644
+--- a/frontend/jetkvm-ui/src/components/DeviceUpdate.tsx
++++ b/frontend/jetkvm-ui/src/components/DeviceUpdate.tsx
+@@ -1,4 +1,7 @@
+-import { Button } from "@components/Button";
++import { useState } from "react";
++
++import { Button, type ButtonPropsType } from "@components/Button";
++import { ConfirmDialog } from "@components/ConfirmDialog";
+ import LoadingSpinner from "@components/LoadingSpinner";
+ import { SettingsItem } from "@components/SettingsItem";
+ import UpdatingStatusCard from "@components/UpdatingStatusCard";
+@@ -15,6 +18,37 @@ const TITLES: Record<UpdateView, () => string> = {
+   failed: m.general_update_error_title,
+ };
+ 
++/** Asks first: the update puts JetKVM's own firmware in place of this one. */
++export function UpdateNowButton({
++  onConfirm,
++  ...button
++}: Omit<ButtonPropsType, "theme" | "onClick"> & { onConfirm: () => void }) {
++  const [asking, setAsking] = useState(false);
++  return (
++    <>
++      <Button
++        {...button}
++        theme="primary"
++        text={m.general_update_now_button()}
++        onClick={() => setAsking(true)}
++        data-testid="update-now-button"
++      />
++      <ConfirmDialog
++        open={asking}
++        onClose={() => setAsking(false)}
++        title={m.power_button_update_title()}
++        description={m.power_button_update_description()}
++        variant="warning"
++        confirmText={m.general_update_now_button()}
++        onConfirm={() => {
++          setAsking(false);
++          onConfirm();
++        }}
++      />
++    </>
++  );
++}
++
+ export function DeviceUpdate({
+   update,
+   channelPending = false,
+@@ -75,14 +109,7 @@ export function DeviceUpdate({
+         }
+         action={
+           view === "updating" ? undefined : view === "available" ? (
+-            <Button
+-              size="SM"
+-              theme="primary"
+-              text={m.general_update_now_button()}
+-              disabled={channelPending}
+-              onClick={start}
+-              data-testid="update-now-button"
+-            />
++            <UpdateNowButton size="SM" disabled={channelPending} onConfirm={start} />
+           ) : (
+             <Button
+               size="SM"
+diff --git a/frontend/jetkvm-ui/src/components/extensions/ATXPowerControl.tsx b/frontend/jetkvm-ui/src/components/extensions/ATXPowerControl.tsx
+index 7d4ec82..d1d4ab8 100644
+--- a/frontend/jetkvm-ui/src/components/extensions/ATXPowerControl.tsx
++++ b/frontend/jetkvm-ui/src/components/extensions/ATXPowerControl.tsx
+@@ -1,105 +1,90 @@
+-import { useEffect, useState } from "react";
+-import { LuHardDrive, LuPower, LuRotateCcw } from "react-icons/lu";
++import React, { useEffect, useRef, useState } from "react";
++import { LuPower } from "react-icons/lu";
+ 
+-import notifications from "@/notifications";
+ import { Button } from "@components/Button";
+ import Card from "@components/Card";
++import {
++  PowerButtonSetup,
++  PressResult,
++  usePowerButton,
++} from "@components/extensions/PowerButtonSetup";
+ import LoadingSpinner from "@components/LoadingSpinner";
+ import { SettingsPageHeader } from "@components/SettingsPageheader";
+-import { JsonRpcResponse, useJsonRpc } from "@hooks/useJsonRpc";
++import { useHidStore } from "@hooks/stores";
+ import { m } from "@localizations/messages.js";
+ 
+-const LONG_PRESS_DURATION = 3000; // 3 seconds for long press
+-
+-interface ATXState {
+-  power: boolean;
+-  hdd: boolean;
+-}
++// 3 seconds for a long press, counted in steps. When the page hangs, the browser runs a timer that
++// is over before it reports the lifted finger, and one long timer would turn a tap into "force off".
++const STEP_MS = 100;
++const LONG_PRESS_STEPS = 30;
+ 
+ export function ATXPowerControl() {
+-  const [isPowerPressed, setIsPowerPressed] = useState(false);
+-  const [powerPressTimer, setPowerPressTimer] = useState<ReturnType<typeof setTimeout> | null>(
+-    null,
+-  );
+-  const [atxState, setAtxState] = useState<ATXState | null>(null);
++  const { state, locked, result, call, press } = usePowerButton();
++  const canPress = Boolean(state?.button) && !locked;
++  // No wire tells us the power LED, but a running computer configures USB
++  const isOn = useHidStore(store => store.usbState === "configured");
+ 
+-  const { send } = useJsonRpc(function onRequest(resp) {
+-    if (resp.method === "atxState") {
+-      setAtxState(resp.params as ATXState);
+-    }
+-  });
++  // The one finger that holds the button. A ref: two events can come before the next render.
++  const hold = useRef<{ pointer: number; timer: ReturnType<typeof setInterval> } | null>(null);
++  const [isHeld, setIsHeld] = useState(false);
+ 
+-  // Request initial state
+-  useEffect(() => {
+-    send("getATXState", {}, (resp: JsonRpcResponse) => {
+-      if ("error" in resp) {
+-        notifications.error(
+-          m.atx_power_control_get_state_error({ error: resp.error.data || m.unknown_error() }),
+-        );
+-        return;
+-      }
+-      setAtxState(resp.result as ATXState);
+-    });
+-  }, [send]);
+-
+-  const handlePowerPress = (pressed: boolean) => {
+-    // Prevent phantom releases
+-    if (!pressed && !isPowerPressed) return;
++  const endHold = () => {
++    clearInterval(hold.current?.timer);
++    hold.current = null;
++    setIsHeld(false);
++  };
+ 
+-    setIsPowerPressed(pressed);
++  const handleDown = (e: React.PointerEvent) => {
++    // A disabled button still gets pointer events. Only the first finger and the left mouse button count.
++    if (!canPress || !e.isPrimary || e.button !== 0) return;
++    endHold();
++    let steps = 0;
++    const timer = setInterval(() => {
++      if (++steps < LONG_PRESS_STEPS) return;
++      endHold();
++      void press("power-long", m.atx_power_control_long_power_button());
++    }, STEP_MS);
++    hold.current = { pointer: e.pointerId, timer };
++    setIsHeld(true);
++  };
+ 
+-    // Handle button press
+-    if (pressed) {
+-      // Start long press timer
+-      const timer = setTimeout(() => {
+-        // Send long press action
+-        console.log("Sending long press ATX power action");
+-        send("setATXPowerAction", { action: "power-long" }, (resp: JsonRpcResponse) => {
+-          if ("error" in resp) {
+-            notifications.error(
+-              m.atx_power_control_send_action_error({
+-                action: m.atx_power_control_long_power_button(),
+-                error: resp.error.data || m.unknown_error(),
+-              }),
+-            );
+-          }
+-          setIsPowerPressed(false);
+-        });
+-      }, LONG_PRESS_DURATION);
++  // A touch keeps sending its moves to the button, also from outside of it.
++  // Whoever slides off has changed their mind, even if they come back.
++  const handleMove = (e: React.PointerEvent) => {
++    if (e.pointerId !== hold.current?.pointer) return;
++    const box = e.currentTarget.getBoundingClientRect();
++    const inside =
++      e.clientX >= box.left &&
++      e.clientX <= box.right &&
++      e.clientY >= box.top &&
++      e.clientY <= box.bottom;
++    if (!inside) endHold();
++  };
+ 
+-      setPowerPressTimer(timer);
+-    }
+-    // Handle button release
+-    else {
+-      // If timer exists, was a short press
+-      if (powerPressTimer) {
+-        clearTimeout(powerPressTimer);
+-        setPowerPressTimer(null);
++  const handleUp = (e: React.PointerEvent) => {
++    handleMove(e);
++    if (e.pointerId !== hold.current?.pointer) return;
++    endHold();
++    void press("power-short", m.atx_power_control_short_power_button());
++  };
+ 
+-        // Send short press action
+-        console.log("Sending short press ATX power action");
+-        send("setATXPowerAction", { action: "power-short" }, (resp: JsonRpcResponse) => {
+-          if ("error" in resp) {
+-            notifications.error(
+-              m.atx_power_control_send_action_error({
+-                action: m.atx_power_control_short_power_button(),
+-                error: resp.error.data || m.unknown_error(),
+-              }),
+-            );
+-          }
+-        });
+-      }
+-    }
++  // The touch was taken away, by a call for example
++  const handleLost = (e: React.PointerEvent) => {
++    if (e.pointerId === hold.current?.pointer) endHold();
+   };
+ 
+-  // Cleanup timer on unmount
++  // Somebody else presses, for example
+   useEffect(() => {
++    if (!canPress) endHold();
++  }, [canPress]);
++
++  useEffect(() => {
++    document.addEventListener("visibilitychange", endHold);
+     return () => {
+-      if (powerPressTimer) {
+-        clearTimeout(powerPressTimer);
+-      }
++      document.removeEventListener("visibilitychange", endHold);
++      clearInterval(hold.current?.timer);
+     };
+-  }, [powerPressTimer]);
++  }, []);
+ 
+   return (
+     <div className="space-y-4">
+@@ -108,12 +93,12 @@ export function ATXPowerControl() {
+         description={m.extensions_atx_power_control_description()}
+       />
+ 
+-      {atxState === null ? (
++      {state === null ? (
+         <Card className="flex min-h-[120px] items-center justify-center p-3">
+           <LoadingSpinner className="h-6 w-6 text-blue-500 dark:text-blue-400" />
+         </Card>
+       ) : (
+-        <Card className="animate-fadeIn min-h-[120px] opacity-0">
++        <Card className="min-h-[120px]">
+           <div className="space-y-4 p-3">
+             {/* Control Buttons */}
+             <div className="flex items-center space-x-2">
+@@ -122,34 +107,20 @@ export function ATXPowerControl() {
+                 theme="light"
+                 LeadingIcon={LuPower}
+                 text={m.atx_power_control_power_button()}
+-                onMouseDown={() => handlePowerPress(true)}
+-                onMouseUp={() => handlePowerPress(false)}
+-                onMouseLeave={() => handlePowerPress(false)}
+-                className={isPowerPressed ? "opacity-75" : ""}
+-              />
+-              <Button
+-                size="SM"
+-                theme="light"
+-                LeadingIcon={LuRotateCcw}
+-                text={m.atx_power_control_reset_button()}
+-                onClick={() => {
+-                  send("setATXPowerAction", { action: "reset" }, (resp: JsonRpcResponse) => {
+-                    if ("error" in resp) {
+-                      notifications.error(
+-                        m.atx_power_control_send_action_error({
+-                          action: m.atx_power_control_reset_button(),
+-                          error: resp.error.data || m.unknown_error(),
+-                        }),
+-                      );
+-                      return;
+-                    }
+-                  });
+-                }}
++                disabled={!canPress}
++                onPointerDown={handleDown}
++                onPointerMove={handleMove}
++                onPointerUp={handleUp}
++                onPointerLeave={handleLost}
++                onPointerCancel={handleLost}
++                onContextMenu={e => e.preventDefault()}
++                className={`touch-none select-none ${isHeld ? "opacity-75" : ""}`}
+               />
+             </div>
+             <p className="text-xs text-slate-500 dark:text-slate-400">
+               {m.atx_power_control_hold_hint()}
+             </p>
++            <PressResult result={result} />
+ 
+             <hr className="border-slate-700/30 dark:border-slate-600/30" />
+             {/* Status Indicators */}
+@@ -158,23 +129,15 @@ export function ATXPowerControl() {
+                 <span className="text-sm text-slate-600 dark:text-slate-400">
+                   <LuPower
+                     strokeWidth={3}
+-                    className={`mr-1 inline ${
+-                      atxState?.power ? "text-green-600" : "text-slate-300"
+-                    }`}
++                    className={`mr-1 inline ${isOn ? "text-green-600" : "text-slate-300 dark:text-slate-600"}`}
+                   />
+                   {m.atx_power_control_power_led()}
+                 </span>
+               </div>
+-              <div className="flex items-center space-x-2">
+-                <span className="text-sm text-slate-600 dark:text-slate-400">
+-                  <LuHardDrive
+-                    strokeWidth={3}
+-                    className={`mr-1 inline ${atxState?.hdd ? "text-blue-400" : "text-slate-300"}`}
+-                  />
+-                  {m.atx_power_control_hdd_led()}
+-                </span>
+-              </div>
+             </div>
++
++            <hr className="border-slate-700/30 dark:border-slate-600/30" />
++            <PowerButtonSetup state={state} locked={locked} call={call} />
+           </div>
+         </Card>
+       )}
+diff --git a/frontend/jetkvm-ui/src/components/extensions/PowerButtonSetup.tsx b/frontend/jetkvm-ui/src/components/extensions/PowerButtonSetup.tsx
+new file mode 100644
+index 0000000..40274a8
+--- /dev/null
++++ b/frontend/jetkvm-ui/src/components/extensions/PowerButtonSetup.tsx
+@@ -0,0 +1,293 @@
++import { useCallback, useEffect, useState } from "react";
++import { create } from "zustand";
++
++import notifications from "@/notifications";
++import { Button } from "@components/Button";
++import LoadingSpinner from "@components/LoadingSpinner";
++import { useJsonRpc } from "@hooks/useJsonRpc";
++import { m } from "@localizations/messages.js";
++
++type Kind = "relay" | "switchbot";
++
++interface FoundButton {
++  id: string;
++  kind: Kind;
++  state: "ready" | "hold-button" | "switch-mode" | "password";
++  rssi: number;
++  battery: number;
++}
++
++export interface PowerButton {
++  phase: "idle" | "searching" | "pairing" | "pressing";
++  /** Goes up with every press the KVM accepted, also over a restart. */
++  presses: number;
++  lastPress: string;
++  lastSetup: string;
++  button: { id: string; kind: Kind; battery: number } | null;
++  found: FoundButton[];
++}
++
++/**
++ * A tap on this page, kept until the KVM shows that it knows about it. Outside of the panel, which
++ * goes away with every lost connection: it would come back with the result of an earlier press.
++ */
++interface Tap {
++  before: number; // the KVM's presses at that moment
++  settled: number; // when its answer came or was given up
++  accepted: boolean;
++  over: boolean;
++  result: string;
++}
++
++const useTap = create<{ tap: Tap | null }>(() => ({ tap: null }));
++const setTap = (tap: Tap | null) => useTap.setState({ tap });
++
++const POLL_MS = 1000;
++const RESULT_KEPT_MS = 600_000; // like the KVM
++const STATE_TIMEOUT_MS = 30_000; // on a slow line a late state is better than none
++
++/** What is left of a tap once the KVM told its state after it. */
++function follow(tap: Tap, now: PowerButton): Tap | null {
++  const counted = now.presses > tap.before;
++  const busy = now.phase !== "idle";
++  // The KVM knows more about it than we do, or does something else by now
++  if ((counted && (busy || now.lastPress)) || (tap.over && busy)) return null;
++  if (tap.over) return performance.now() - tap.settled < RESULT_KEPT_MS ? tap : null;
++  // Same number: the tap never arrived. A smaller one: the KVM could not save the last ones.
++  const same = now.presses === tap.before && !tap.accepted;
++  return { ...tap, over: true, result: same ? "not-pressed" : "unclear" };
++}
++
++const reason = (error: { data?: string }) =>
++  error.data === "Busy" ? m.power_button_busy() : error.data || m.unknown_error();
++
++/** The KVM's view of the power button, asked for every second, and the taps on this page. */
++export function usePowerButton() {
++  const { request } = useJsonRpc();
++  const [state, setState] = useState<PowerButton | null>(null);
++  const tap = useTap(store => store.tap);
++
++  const refresh = useCallback(async () => {
++    const asked = performance.now();
++    const resp = await request("getPowerButton", {}, STATE_TIMEOUT_MS);
++    if (typeof resp === "string" || "error" in resp) return;
++    const now = resp.result as unknown as PowerButton;
++    setState(now);
++    // A state from before the tap was settled says nothing about it
++    const last = useTap.getState().tap;
++    if (last && asked >= last.settled) setTap(follow(last, now));
++  }, [request]);
++
++  useEffect(() => {
++    let open = true;
++    let timer: ReturnType<typeof setTimeout>;
++    const poll = async () => {
++      await refresh();
++      if (open) timer = setTimeout(() => void poll(), POLL_MS);
++    };
++    void poll();
++    return () => {
++      open = false;
++      clearTimeout(timer);
++    };
++  }, [refresh]);
++
++  const call = async (method: string, params: object) => {
++    const resp = await request(method, params);
++    if (resp === "unsent") notifications.error(m.power_button_no_connection());
++    else if (resp !== "timeout" && "error" in resp) notifications.error(reason(resp.error));
++    void refresh();
++  };
++
++  /** Sends the tap once. If its answer gets lost, the KVM's state tells what became of it. */
++  const press = async (action: string, name: string) => {
++    if (!state) return;
++    const tap = { before: state.presses, accepted: false, over: false, result: "pressing" };
++    setTap({ ...tap, settled: Infinity });
++    const resp = await request("setATXPowerAction", { action });
++    const settled = performance.now();
++    if (resp === "timeout") {
++      setTap({ ...tap, settled, result: "unclear" });
++    } else if (resp === "unsent" || "error" in resp) {
++      setTap({ ...tap, settled, over: true, result: "not-pressed" });
++      const error = resp === "unsent" ? m.power_button_no_connection() : reason(resp.error);
++      notifications.error(m.atx_power_control_send_action_error({ action: name, error }));
++    } else {
++      setTap({ ...tap, settled, accepted: true });
++    }
++    void refresh();
++  };
++
++  const locked = state?.phase !== "idle" || (tap !== null && !tap.over);
++  const result = tap?.result ?? (state?.phase === "pressing" ? "pressing" : state?.lastPress);
++
++  return { state, locked, result, call, press };
++}
++
++const kindName = (kind: Kind) =>
++  kind === "relay" ? m.power_button_kind_relay() : m.power_button_kind_finger();
++
++const signalText = (rssi: number) =>
++  rssi >= -60
++    ? m.power_button_signal_strong()
++    : rssi >= -75
++      ? m.power_button_signal_medium()
++      : m.power_button_signal_weak();
++
++const batteryText = (battery: number) =>
++  battery >= 0 ? m.power_button_battery({ percent: battery }) : null;
++
++const problems: Record<string, () => string> = {
++  "hold-button": m.power_button_setup_hold_button,
++  "not-reached": m.power_button_setup_not_reached,
++  "not-saved": m.power_button_setup_not_saved,
++  "nothing-found": m.power_button_setup_nothing_found,
++  "no-bluetooth": m.power_button_setup_no_bluetooth,
++  "battery-empty": m.power_button_battery_empty,
++  password: m.power_button_password,
++  "finger-refused": m.power_button_setup_finger_refused,
++};
++
++const results: Record<string, () => string> = {
++  pressed: m.power_button_pressed,
++  "not-pressed": m.power_button_not_pressed,
++  unclear: m.power_button_unclear,
++  "wrong-mode": m.power_button_wrong_mode,
++  "battery-empty": m.power_button_battery_empty,
++  password: m.power_button_password,
++  "finger-refused": m.power_button_finger_refused,
++  refused: m.power_button_refused,
++};
++
++export function PressResult({ result = "" }: { result?: string }) {
++  if (result === "pressing") {
++    return (
++      <p role="status" className="flex items-center gap-x-2 text-[13px] leading-5 text-ink-muted">
++        <LoadingSpinner className="size-4" />
++        {m.power_button_pressing()}
++      </p>
++    );
++  }
++  if (!result) return null;
++  // A word this page does not know must not pass in silence
++  const text = results[result] ?? m.power_button_unclear;
++  return (
++    <p
++      role="status"
++      className={`text-[13px] leading-5 ${result === "pressed" ? "text-ink" : "text-danger-ink"}`}
++    >
++      {text()}
++    </p>
++  );
++}
++
++function FoundRow({ item, onPair }: { item: FoundButton; onPair: () => void }) {
++  const details = [`…${item.id.slice(-5)}`, signalText(item.rssi), batteryText(item.battery)];
++  const hint =
++    item.state === "hold-button"
++      ? m.power_button_found_hold_button()
++      : item.state === "switch-mode"
++        ? m.power_button_found_switch_mode()
++        : item.state === "password"
++          ? m.power_button_password()
++          : null;
++  return (
++    <li className="flex items-center justify-between gap-x-3 px-4 py-3">
++      <div className="min-w-0 space-y-0.5">
++        <p className="text-[13px] leading-5 font-medium text-ink">{kindName(item.kind)}</p>
++        <p className="text-[12.5px] leading-[18px] text-ink-muted tabular-nums">
++          {details.filter(Boolean).join(" · ")}
++        </p>
++        {hint && <p className="text-[12.5px] leading-[18px] text-ink-muted">{hint}</p>}
++      </div>
++      <Button
++        size="SM"
++        theme="light"
++        text={m.power_button_pair()}
++        aria-label={`${m.power_button_pair()} ${kindName(item.kind)} ${item.id}`}
++        disabled={item.state === "hold-button" || item.state === "password"}
++        onClick={onPair}
++      />
++    </li>
++  );
++}
++
++export function PowerButtonSetup({
++  state,
++  locked,
++  call,
++}: {
++  state: PowerButton;
++  locked: boolean;
++  call: (method: string, params: object) => Promise<void>;
++}) {
++  const { button, phase, found, lastSetup } = state;
++  const problem =
++    lastSetup && lastSetup !== "paired"
++      ? (problems[lastSetup] ?? m.power_button_setup_not_reached)
++      : null;
++  // In the order they were found: rows must not swap under a finger
++  const showList = found.length > 0 && (phase === "searching" || phase === "idle");
++
++  return (
++    <div className="space-y-3">
++      <div className="flex items-center justify-between gap-x-3">
++        <div className="min-w-0 space-y-0.5">
++          <p className="text-[13px] leading-5 font-medium text-ink">
++            {button ? kindName(button.kind) : m.power_button_none()}
++          </p>
++          {button && (
++            <p className="text-[12.5px] leading-[18px] text-ink-muted tabular-nums">
++              {[`…${button.id.slice(-5)}`, batteryText(button.battery)].filter(Boolean).join(" · ")}
++            </p>
++          )}
++        </div>
++        <Button
++          size="SM"
++          theme={button ? "light" : "primary"}
++          text={button ? m.power_button_replace() : m.power_button_search()}
++          disabled={locked}
++          onClick={() => void call("searchPowerButton", {})}
++        />
++      </div>
++
++      {(phase === "searching" || phase === "pairing") && (
++        <div className="space-y-2 text-[13px] leading-5 text-ink-muted">
++          <p role="status" className="flex items-center gap-x-2 text-ink">
++            <LoadingSpinner className="size-4" />
++            {phase === "searching" ? m.power_button_searching() : m.power_button_pairing()}
++          </p>
++          {phase === "searching" && (
++            <>
++              <p>{m.power_button_search_hint_relay()}</p>
++              <p>{m.power_button_search_hint_finger()}</p>
++            </>
++          )}
++        </div>
++      )}
++
++      {phase === "idle" && lastSetup === "paired" && (
++        <p role="status" className="text-[13px] leading-5 text-ink">
++          {m.power_button_setup_paired()}
++        </p>
++      )}
++      {phase === "idle" && problem && (
++        <p role="alert" className="text-[13px] leading-5 text-danger-ink">
++          {problem()}
++        </p>
++      )}
++
++      {showList && (
++        <ul className="divide-y divide-line rounded-xl bg-column ring-1 ring-line ring-inset">
++          {found.map(item => (
++            <FoundRow
++              key={item.id}
++              item={item}
++              onPair={() => void call("pairPowerButton", { id: item.id })}
++            />
++          ))}
++        </ul>
++      )}
++    </div>
++  );
++}
+diff --git a/frontend/jetkvm-ui/src/components/popovers/ExtensionPopover.tsx b/frontend/jetkvm-ui/src/components/popovers/ExtensionPopover.tsx
+index ee592dc..fb8f163 100644
+--- a/frontend/jetkvm-ui/src/components/popovers/ExtensionPopover.tsx
++++ b/frontend/jetkvm-ui/src/components/popovers/ExtensionPopover.tsx
+@@ -8,7 +8,7 @@ import { DCPowerControl } from "@components/extensions/DCPowerControl";
+ import { SerialConsole } from "@components/extensions/SerialConsole";
+ import { usePopoverClose } from "@components/Popover";
+ import { SettingsPageHeader } from "@components/SettingsPageheader";
+-import { useUiStore } from "@hooks/stores";
++import { useCapability, useUiStore } from "@hooks/stores";
+ import { JsonRpcResponse, useJsonRpc } from "@hooks/useJsonRpc";
+ import { m } from "@localizations/messages.js";
+ 
+@@ -42,6 +42,10 @@ export default function ExtensionPopover() {
+   const usbSerialConsole = useUiStore(state => state.usbSerialConsoleEnabled);
+   const setTerminalType = useUiStore(state => state.setTerminalType);
+   const close = usePopoverClose();
++  const powerButtonOnly = useCapability("power_button");
++  const extensions = AVAILABLE_EXTENSIONS.filter(
++    ({ id }) => !powerButtonOnly || id === "atx-power",
++  );
+ 
+   // Load active extension on component mount
+   useEffect(() => {
+@@ -101,7 +105,7 @@ export default function ExtensionPopover() {
+               description={m.extension_popover_load_and_manage_extensions()}
+             />
+             <div className="divide-y divide-line rounded-xl bg-surface">
+-              {AVAILABLE_EXTENSIONS.map(extension => (
++              {extensions.map(extension => (
+                 <div
+                   key={extension.id}
+                   className="flex items-center justify-between gap-x-3 px-4 py-3"
+diff --git a/frontend/jetkvm-ui/src/hooks/stores.ts b/frontend/jetkvm-ui/src/hooks/stores.ts
+index 4e30386..9036332 100644
+--- a/frontend/jetkvm-ui/src/hooks/stores.ts
++++ b/frontend/jetkvm-ui/src/hooks/stores.ts
+@@ -801,6 +801,7 @@ export interface DeviceState {
+ export type Capability =
+   | "shell"
+   | "extensions"
++  | "power_button" // the only extension is a power button over Bluetooth
+   | "usb_serial"
+   | "custom_edid"
+   | "upload_channel"
+diff --git a/frontend/jetkvm-ui/src/routes/devices.$id.settings.general._index.tsx b/frontend/jetkvm-ui/src/routes/devices.$id.settings.general._index.tsx
+index a021a04..d74f871 100644
+--- a/frontend/jetkvm-ui/src/routes/devices.$id.settings.general._index.tsx
++++ b/frontend/jetkvm-ui/src/routes/devices.$id.settings.general._index.tsx
+@@ -43,20 +43,12 @@ export default function SettingsGeneralRoute({
+     setFailsafeMode(false, "");
+     navigateTo("/");
+   };
+-  const [autoUpdate, setAutoUpdate] = useState(true);
+   const [devChannel, setDevChannel] = useState<boolean>();
+   const update = useDeviceUpdate(checkForUpdates, devChannel);
+   const [devChannelPending, setDevChannelPending] = useState(false);
+-  // Auto-update also updates OS Services on the connected computer.
+-  const osServices = useCapability("os_services");
+   const removableStorage = useCapability("removable_storage");
+   const [confirmFactoryReset, setConfirmFactoryReset] = useState(false);
+   useEffect(() => {
+-    send("getAutoUpdateState", {}, (resp: JsonRpcResponse) => {
+-      if ("error" in resp) return;
+-      setAutoUpdate(resp.result as boolean);
+-    });
+-
+     let active = true;
+     void request("getDevChannelState", {}).then(resp => {
+       if (!active) return;
+@@ -68,19 +60,7 @@ export default function SettingsGeneralRoute({
+     return () => {
+       active = false;
+     };
+-  }, [send, request]);
+-
+-  const handleAutoUpdateChange = (enabled: boolean) => {
+-    send("setAutoUpdateState", { enabled }, (resp: JsonRpcResponse) => {
+-      if ("error" in resp) {
+-        notifications.error(
+-          m.general_auto_update_error({ error: resp.error.data || m.unknown_error() }),
+-        );
+-        return;
+-      }
+-      setAutoUpdate(enabled);
+-    });
+-  };
++  }, [request]);
+ 
+   const handleDevChannelChange = (enabled: boolean) => {
+     setDevChannelPending(true);
+@@ -120,18 +100,9 @@ export default function SettingsGeneralRoute({
+         <DeviceUpdate update={update} channelPending={devChannelPending} />
+         <SettingsItem
+           title={m.general_auto_update_title()}
+-          description={
+-            osServices
+-              ? m.general_auto_update_description_os_services()
+-              : m.general_auto_update_description()
+-          }
++          description={m.general_auto_update_power_button()}
+         >
+-          <Switch
+-            checked={autoUpdate}
+-            onChange={e => {
+-              handleAutoUpdateChange(e.target.checked);
+-            }}
+-          />
++          <Switch checked={false} disabled />
+         </SettingsItem>
+         <SettingsItem
+           title={m.advanced_dev_channel_title()}
+@@ -241,6 +212,7 @@ export default function SettingsGeneralRoute({
+             items={[m.advanced_factory_reset_item_tf_files()]}
+           />
+         )}
++        <p>{m.power_button_factory_reset()}</p>
+       </ConfirmDialog>
+     </>
+   );
+diff --git a/frontend/jetkvm-ui/src/routes/devices.$id.tsx b/frontend/jetkvm-ui/src/routes/devices.$id.tsx
+index ce5c8ed..b41b360 100644
+--- a/frontend/jetkvm-ui/src/routes/devices.$id.tsx
++++ b/frontend/jetkvm-ui/src/routes/devices.$id.tsx
+@@ -613,11 +613,13 @@ export default function KvmIdRoute() {
+   // One channel per peer connection: a channel from a previous peer is dead
+   // after a reconnect, so it is closed and replaced rather than kept.
+   const extensions = useCapability("extensions");
++  const powerButtonOnly = useCapability("power_button");
++  const serialWanted = extensions && !powerButtonOnly;
+   useEffect(() => {
+-    const channel = extensions ? openDataChannel(peerConnection, "serial") : null;
++    const channel = serialWanted ? openDataChannel(peerConnection, "serial") : null;
+     setSerialConsole(channel);
+     return () => channel?.close();
+-  }, [peerConnection, extensions]);
++  }, [peerConnection, serialWanted]);
+ 
+   // CDC-ACM console data channel
+   const [cdcACMConsole, setCdcACMConsole] = useState<RTCDataChannel | null>(null);
+diff --git a/frontend/jetkvm-ui/src/routes/devices.$id.welcome.tsx b/frontend/jetkvm-ui/src/routes/devices.$id.welcome.tsx
+index b1c9835..64f478e 100644
+--- a/frontend/jetkvm-ui/src/routes/devices.$id.welcome.tsx
++++ b/frontend/jetkvm-ui/src/routes/devices.$id.welcome.tsx
+@@ -9,6 +9,7 @@ import api from "@/api";
+ import { DEVICE_API } from "@/ui.config";
+ import { cloudAdoptUrl } from "@/utils";
+ import { Button } from "@components/Button";
++import { UpdateNowButton } from "@components/DeviceUpdate";
+ import { FeatureTiles } from "@components/FeatureTiles";
+ import { FlowPage } from "@components/FlowPage";
+ import { InlineError } from "@components/InlineError";
+@@ -736,15 +737,12 @@ export function WelcomeUpdateRoute() {
+       {failed && failure && <InlineError text={failure} />}
+       <div className="flex flex-col items-center gap-2">
+         {!failed && (
+-          <Button
++          <UpdateNowButton
+             size="LG"
+-            theme="primary"
+             fullWidth
+             textAlign="center"
+-            text={m.general_update_now_button()}
+-            onClick={start}
+             disabled={link !== "open"}
+-            data-testid="update-now-button"
++            onConfirm={start}
+           />
+         )}
+         {failed ? (
+diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
+index 7994be5..147ba25 100644
+--- a/main/CMakeLists.txt
++++ b/main/CMakeLists.txt
+@@ -5,7 +5,7 @@ set(_jetkvm_main_priv_requires
+         jetkvm_hid_profiles jetkvm_hdmi_bridge jetkvm_mdns jetkvm_memory_owners jetkvm_memory_policy
+         jetkvm_mqtt jetkvm_network_settings jetkvm_oidc jetkvm_os_services jetkvm_ota jetkvm_screen jetkvm_settings
+         jetkvm_time_sync jetkvm_tailscale jetkvm_usb_debugging jetkvm_usb_hid jetkvm_usb_service jetkvm_video
+-        jetkvm_video_quality jetkvm_virtual_media jetkvm_wireguard jetkvm_wol
++        jetkvm_power_button jetkvm_video_quality jetkvm_virtual_media jetkvm_wireguard jetkvm_wol
+         esp_app_format esp_driver_gpio esp_system
+         heap nvs_flash)
+ 
+@@ -26,3 +26,6 @@ else()
+     target_compile_definitions(${COMPONENT_LIB} PRIVATE
+         USB_MSC_BENCHMARK_AUTOMOUNT_FIRST_IMAGE=0)
+ endif()
++if(JETKVM_BOARD_VARIANT STREQUAL "wifi")
++    target_compile_definitions(${COMPONENT_LIB} PRIVATE JETKVM_BOARD_WIFI_BUTTON=1)
++endif()
+diff --git a/main/main.c b/main/main.c
+index 3576515..1c2e979 100644
+--- a/main/main.c
++++ b/main/main.c
+@@ -12,6 +12,7 @@
+ #include <string.h>
+ #include <strings.h>
+ 
++#include "jetkvm_power_button.h"
+ #include "freertos/FreeRTOS.h"
+ #include "freertos/task.h"
+ #include "esp_heap_caps.h"
+@@ -1139,6 +1140,25 @@ static void flush_console(void)
+     jetkvm_console_flush();
+ }
+ 
++#if JETKVM_BOARD_WIFI
++static void radio_chip_retry(void *arg)
++{
++    (void)arg;
++    esp_system_abort("the radio chip did not start");
++}
++
++/* Without its radio chip nobody reaches the KVM, and nobody may be there to
++ * pull the plug. Not at once: every start may write the chip's program again. */
++static void restart_without_radio_chip(void)
++{
++    static esp_timer_handle_t timer;
++    const esp_timer_create_args_t args = { .callback = radio_chip_retry, .name = "radio_chip" };
++    if (esp_timer_create(&args, &timer) == ESP_OK) {
++        (void)esp_timer_start_once(timer, 10 * 60 * 1000000ULL);
++    }
++}
++#endif
++
+ void app_main(void)
+ {
+     /* Before anything logs from a task that must not wait for the console.
+@@ -1210,6 +1230,7 @@ void app_main(void)
+     ret = jetkvm_c5_wifi_start();
+     if (ret != ESP_OK) {
+         ESP_LOGE(TAG, "ESP32-C5 Wi-Fi startup failed: %s", esp_err_to_name(ret));
++        restart_without_radio_chip();
+     } else {
+         ESP_LOGI(TAG, "ESP32-C5 Wi-Fi startup passed");
+         jetkvm_screen_set_wifi_setup_handler(wifi_setup_from_display);
+@@ -1228,6 +1249,9 @@ void app_main(void)
+         jetkvm_usb_debugging_start();
+     }
+ 
++#if JETKVM_BOARD_WIFI_BUTTON
++    p4_device_set_power_button_available(jetkvm_power_button_init());
++#endif
+     p4_device_set_wake_on_lan_available(false);
+     ret = jetkvm_wol_init();
+     if (ret != ESP_OK) {
+diff --git a/sdkconfig.wifi.defaults b/sdkconfig.wifi.defaults
+index 3ec9904..358d937 100644
+--- a/sdkconfig.wifi.defaults
++++ b/sdkconfig.wifi.defaults
+@@ -54,3 +54,7 @@ CONFIG_LV_FONT_MONTSERRAT_16=y
+ 
+ # Hotspot mode shows the QR code of its network on the display.
+ CONFIG_LV_USE_QRCODE=y
++
++# The power button pairs over an encrypted link. ESP-IDF v6.0.2 computes the
++# shared key wrongly with TinyCrypt on the P4 (fixed in v6.0.3).
++CONFIG_BT_NIMBLE_CRYPTO_STACK_MBEDTLS=y

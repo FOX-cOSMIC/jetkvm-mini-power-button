@@ -1,0 +1,15 @@
+diff --git a/components/nvs_flash/src/nvs_page.cpp b/components/nvs_flash/src/nvs_page.cpp
+index 2a1226ea..51aef95a 100644
+--- a/components/nvs_flash/src/nvs_page.cpp
++++ b/components/nvs_flash/src/nvs_page.cpp
+@@ -812,7 +812,9 @@ esp_err_t Page::mLoadEntryTable()
+         }
+ 
+         // check that last item is not duplicate
+-        if (lastItemIndex != INVALID_ENTRY) {
++        // Blob chunks are left out: this search does not see their version, so it would erase the old
++        // value when the power was cut before the new one was complete. Storage::init clears them up.
++        if (lastItemIndex != INVALID_ENTRY && item.datatype != ItemType::BLOB_DATA) {
+             size_t findItemIndex = 0;
+             Item dupItem;
+             if (findItem(item.nsIndex, item.datatype, item.key, findItemIndex, dupItem) == ESP_OK) {

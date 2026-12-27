@@ -1,0 +1,14 @@
+menu "Power button board"
+    config PB_SIMULATION
+        bool "Run in QEMU: relay, button and light on the console"
+        default n
+    config PB_RELAY_GPIO
+        int "Relay pin"
+        default 2
+    config PB_BUTTON_GPIO
+        int "Button on the board, low when pressed"
+        default 9
+    config PB_LED_GPIO
+        int "LED on the board"
+        default 7
+endmenu

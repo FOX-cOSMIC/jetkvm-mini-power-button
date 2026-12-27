@@ -1,0 +1,15 @@
+diff --git a/components/bt/host/nimble/nimble/nimble/host/src/ble_hs.c b/components/bt/host/nimble/nimble/nimble/host/src/ble_hs.c
+index 35e0626..a5291bb 100644
+--- a/components/bt/host/nimble/nimble/nimble/host/src/ble_hs.c
++++ b/components/bt/host/nimble/nimble/nimble/host/src/ble_hs.c
+@@ -579,8 +579,9 @@ ble_hs_timer_reset(uint32_t ticks)
+     int rc;
+ 
+     if (!ble_hs_is_enabled()) {
++        /* Do not free it here: the host task may be handling its last event on
++         * the other core. ble_hs_deinit() frees it, once that task has ended. */
+         ble_npl_callout_stop(&ble_hs_timer);
+-        ble_npl_callout_deinit(&ble_hs_timer);
+     } else {
+         rc = ble_npl_callout_reset(&ble_hs_timer, ticks);
+         BLE_HS_DBG_ASSERT_EVAL(rc == 0);

@@ -1,0 +1,74 @@
+diff --git a/nimble/transport/uart_ll/src/hci_uart.c b/nimble/transport/uart_ll/src/hci_uart.c
+index 94a57b1..eac4e59 100644
+--- a/nimble/transport/uart_ll/src/hci_uart.c
++++ b/nimble/transport/uart_ll/src/hci_uart.c
+@@ -29,7 +29,7 @@
+ #include "nimble/transport.h"
+ #include "nimble/transport/hci_h4.h"
+ 
+-#define TX_Q_SIZE   (MYNEWT_VAL(BLE_TRANSPORT_ACL_FROM_HS_COUNT) + 1)
++#define TX_Q_SIZE   (MYNEWT_VAL(BLE_TRANSPORT_ACL_FROM_HS_COUNT) + 8)
+ 
+ struct hci_uart_tx {
+     uint8_t type;
+diff --git a/porting/nimble/src/hal_uart.c b/porting/nimble/src/hal_uart.c
+index ac58952..3dbe470 100644
+--- a/porting/nimble/src/hal_uart.c
++++ b/porting/nimble/src/hal_uart.c
+@@ -9,6 +9,8 @@
+ #include "freertos/task.h"
+ #include "freertos/queue.h"
+ #include "driver/uart.h"
++#include "freertos/FreeRTOS.h"
++#include "freertos/semphr.h"
+ #include "hal/hal_uart.h"
+ #include "esp_log.h"
+ #include "esp_attr.h"
+@@ -62,7 +64,7 @@ static void hci_uart_rx_task(void *pvParameters)
+     uint8_t* dtmp = (uint8_t*) nimble_platform_mem_calloc(1,RD_BUF_SIZE);
+     while(hci_uart.uart_opened) {
+         //Waiting for UART event.
+-        if(xQueueReceive(hci_uart.evt_queue, (void * )&event, (TickType_t)portMAX_DELAY)) {
++        if(xQueueReceive(hci_uart.evt_queue, (void * )&event, portMAX_DELAY)) {
+             bzero(dtmp, RD_BUF_SIZE);
+             ESP_LOGD(TAG, "uart[%d] event:", hci_uart.port);
+             switch(event.type) {
+@@ -108,7 +110,6 @@ static void hci_uart_rx_task(void *pvParameters)
+                     break;
+                 //Others
+                 default:
+-                    ESP_LOGI(TAG, "uart event type: %d", event.type);
+                     break;
+             }
+         }
+@@ -156,6 +157,9 @@ IRAM_ATTR
+ #endif
+ void hal_uart_start_tx(int uart_no)
+ {
++    static SemaphoreHandle_t lock;
++    if (lock == NULL) lock = xSemaphoreCreateMutex();
++    xSemaphoreTake(lock, portMAX_DELAY);
+     int data;
+     uint8_t u8_data=0;
+     while(1){
+@@ -167,6 +171,7 @@ void hal_uart_start_tx(int uart_no)
+             break;
+         }
+     }
++    xSemaphoreGive(lock);
+     if(hci_uart.tx_done) {
+         hci_uart.tx_done(hci_uart.u_func_arg);
+     }
+@@ -179,7 +184,11 @@ int hal_uart_close(int uart_no)
+     if(hci_uart.rx_task_handler != NULL) {
+         ESP_LOGW(TAG,"Waiting for uart task finish...");
+     }
+-    while (hci_uart.rx_task_handler != NULL);
++    const uart_event_t wake_up = { .type = UART_EVENT_MAX };
++    while (hci_uart.rx_task_handler != NULL) {
++        xQueueSend(hci_uart.evt_queue, &wake_up, 0);
++        vTaskDelay(1);
++    }
+ 
+     uart_driver_delete(uart_no);
+     ESP_LOGI(TAG,"hci uart close success.");

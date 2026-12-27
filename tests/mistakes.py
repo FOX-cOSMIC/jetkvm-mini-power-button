@@ -1,0 +1,82 @@
+"""Puts one deliberate mistake at a time into the firmware; the fault search has to notice each of them.
+
+usage: mistakes.py      run.sh runs it; PB_WORK names the work folder
+"""
+import os
+import shutil
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PARTS = f'{os.path.dirname(HERE)}/firmware/components'
+WORK = f"{os.environ['PB_WORK']}/tests/mistakes"
+BOARD, CLIENT, BUTTON = 'pb_board/pb_board.c', 'pb_client/pb_client.c', 'jetkvm_power_button/jetkvm_power_button.c'
+
+MISTAKES = {  # name: (file, right, wrong)
+    'the board forgets the press number': (BOARD, '    s_status.last_id = id;\n', '    s_status.last_id = 0;\n'),
+    'the relay closes before the number is saved': (BOARD, '    if (save() != ESP_OK) {\n        s_status = before;',
+        '    relay_set(true); relay_set(false);\n    if (save() != ESP_OK) {\n        s_status = before;'),
+    'an interrupted press counts as done': (BOARD, 'PB_STATE_INTERRUPTED : saved.state', 'PB_STATE_DONE : saved.state'),
+    'every press is a long one': (BOARD, '    s_hold_ms = hold_ms;\n', '    s_hold_ms = 11000;\n'),
+    'the relay closes without the guard timer': (BOARD, '* 1000U) == ESP_OK;\n', '* 1000U) != 12345;\n'),
+    'the board keeps a new key only in memory': (BOARD,
+        'esp_err_t error = nvs_set_blob(nvs, "key", link->new_key, sizeof(link->new_key));', 'esp_err_t error = ESP_OK;'),
+    'the board does not restart when Bluetooth is broken': (BOARD, '#define CARE_LOST_MS 40000 ', '#define CARE_LOST_MS 40000000 '),
+    'the board does not notice that its NimBLE hangs': (BOARD, '        if (!host_alive()) well = false;\n', '        (void)host_alive();\n'),
+    'no random number before the connection is reported': (BOARD, 'const link_t *link = link_for(conn);', 'const link_t *link = link_of(conn);'),
+    'the daily restart does not look what is going on': (BOARD, '    if (idle) {\n', '    if (idle || true) {\n'),
+    'the daily restart does not look for a press': (BOARD, 'idle = s_status.state != PB_STATE_PRESSING && ', 'idle = '),
+    'the daily restart does not look for an open window': (BOARD, 'idle = s_status.state != PB_STATE_PRESSING && !s_window_open;',
+        'idle = s_status.state != PB_STATE_PRESSING;'),
+    'the board restarts in the middle of a press when Bluetooth is broken': (BOARD, '== pdTRUE && s_status.state == PB_STATE_PRESSING) {', '== pdTRUE && false) {'),
+    'the restart of a broken board waits for the lock for ever': (BOARD, 'pdMS_TO_TICKS(LOCK_MS)) == pdTRUE', 'portMAX_DELAY) == pdTRUE'),
+    'the end of the pairing window waits for the lock for ever': (BOARD, 'pdMS_TO_TICKS(LOCK_MS)) != pdTRUE', 'portMAX_DELAY) != pdTRUE'),
+    'the board waits until a clock that jumped back has caught up': (BOARD, 'return since >= 0 ? since : INT64_MAX;', 'return since;'),
+    'a connection that ends before it was reported keeps its place': (BOARD, 'event->connect.status != 0 || ms_since(', 'event->connect.status == 0 && ms_since('),
+    'the KVM forgets that it has sent the command': (CLIENT, 'job->maybe_sent = true;\n        rc = write_value', 'rc = write_value'),
+    'a sent command counts as a press': (CLIENT, 'job->maybe_sent ? PB_RESULT_UNKNOWN', 'job->maybe_sent ? PB_RESULT_DONE'),
+    'pairing does not ask whether the board has the key': (CLIENT, '    if (rc == 0) rc = check_relay_key(key);\n    if (rc == BLE_HS_ERR_ATT_BASE + PB_ATT_ERR_AUTH) {',
+        '    if (rc == 0) {'),
+    'Bluetooth is stopped although it never ran': (CLIENT, '    if (s_host_ran) {\n', '    if (s_host_ran || true) {\n'),
+    'any message counts as the answer of the finger': (CLIENT, 'event->notify_rx.attr_handle == s_read_handle &&', 'true &&'),
+    'a second answer of the finger passes for the press': (CLIENT, '        vTaskDelay(pdMS_TO_TICKS(1000));\n        const uint8_t press[3]', '        const uint8_t press[3]'),
+    'the hold time of the finger is not read back': (CLIENT, 'state.hold_s != hold_s) rc', 'false) rc'),
+    'the finger is not given time for a long press': (CLIENT, '    if (hold_s == 0) return PB_RESULT_DONE;\n', '    if (hold_s < 99) return PB_RESULT_DONE;\n'),
+    'the same board gets a new key': (BUTTON, '            const uint8_t *key = known_key(s_choice.address);\n', '            const uint8_t *key = NULL;\n'),
+    'a board that has our key is shown as locked': (BUTTON, 's_found[at].state = PB_FOUND_READY;', '(void)0;'),
+    'nothing on flash says that a press is under way': (BUTTON, '    set_last_press("unclear");\n', ''),
+    'the result is kept without the number of its press': (BUTTON, '        s_presses = result.presses;\n', '        s_presses = esp_random() >> 2;\n'),
+    'the KVM says not-pressed when it cannot save the result': (BUTTON, '    (void)save("result", &result, sizeof(result));\n',
+        '    if (save("result", &result, sizeof(result)) != ESP_OK) (void)strlcpy(s_last_press, "not-pressed", sizeof(s_last_press));\n'),
+    'the KVM forgets the relay board that is replaced': (BUTTON,
+        'if (s_configured && s_target.kind == PB_TARGET_RELAY && memcmp(s_target.address, target->address, 6) != 0) {', 'if (false) {'),
+    'an old result stays on the panel': (BUTTON, '#define RESULT_KEPT_MS 600000U\n', '#define RESULT_KEPT_MS 6000000U\n'),
+    'the KVM hangs for ever with Bluetooth': (BUTTON, '    (void)esp_timer_start_once(s_job_timer, JOB_MAX_MS * 1000ULL);\n', ''),
+}
+
+
+def try_out(number, name):
+    file, right, wrong = MISTAKES[name]
+    folder = f'{WORK}/{number}'
+    shutil.rmtree(folder, ignore_errors=True)
+    shutil.copytree(PARTS, f'{folder}/components')
+    path = f'{folder}/components/{file}'
+    with open(path) as source:
+        text = source.read()
+    if text.count(right) != 1:
+        return False, 'the firmware has changed: adapt this mistake'
+    with open(path, 'w') as source:
+        source.write(text.replace(right, wrong))
+    built = subprocess.run([f'{HERE}/build.sh', f'{folder}/components', f'{folder}/search'], capture_output=True, text=True)
+    if built.returncode != 0:
+        return False, f'does not build\n{built.stderr}'
+    done = subprocess.run([f'{folder}/search', 'mistake'], capture_output=True, text=True)
+    return done.returncode == 1, done.stdout.strip() or f'nothing noticed, exit code {done.returncode}'
+
+
+with ThreadPoolExecutor(5) as pool:
+    results = list(pool.map(try_out, range(len(MISTAKES)), MISTAKES))
+for name, (noticed, said) in zip(MISTAKES, results):
+    print(f"{'ok    ' if noticed else 'FAILED'}  mistake noticed: {name} -> {said}")
+sys.exit(0 if all(noticed for noticed, _ in results) else 1)

@@ -1,0 +1,61 @@
+diff --git a/managed_components/espressif__esp_hosted/host/drivers/bt/vhci_drv.c b/managed_components/espressif__esp_hosted/host/drivers/bt/vhci_drv.c
+--- a/managed_components/espressif__esp_hosted/host/drivers/bt/vhci_drv.c
++++ b/managed_components/espressif__esp_hosted/host/drivers/bt/vhci_drv.c
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: Apache-2.0
+  */
+ 
++#include <stdatomic.h>
+ #include <stdint.h>
+ #include <stddef.h>
+ #include <stdbool.h>
+@@ -59,10 +60,31 @@
+ }
+ 
+ #if H_BT_HOST_ESP_NIMBLE
++/* The co-processor may still send packets when NimBLE is off and its memory
++ * is freed. Older ESP-IDF does not say when that is. */
++static atomic_bool s_host_up = !H_BT_ENABLE_LL_INIT;
++static atomic_bool s_rx_busy;
++
++static int hci_rx(uint8_t *buf, size_t buf_len);
++
++H_WEAK_REF int hci_rx_handler(uint8_t *buf, size_t buf_len)
++{
++	int rc = ESP_FAIL;
++
++	atomic_store(&s_rx_busy, true);
++	if (atomic_load(&s_host_up)) {
++		rc = hci_rx(buf, buf_len);
++	} else {
++		ESP_LOGW(TAG, "Rx: NimBLE is off, dropping %u bytes", (unsigned)buf_len);
++	}
++	atomic_store(&s_rx_busy, false);
++	return rc;
++}
++
+ /**
+  * HCI_H4_xxx is the first byte of the received data
+  */
+-H_WEAK_REF int hci_rx_handler(uint8_t *buf, size_t buf_len)
++static int hci_rx(uint8_t *buf, size_t buf_len)
+ {
+ 	uint8_t * data = buf;
+ 	uint32_t len_total_read = buf_len;
+@@ -152,11 +174,16 @@
+ void ble_transport_ll_init(void)
+ {
+ 	ESP_ERROR_CHECK(transport_drv_reconfigure());
++	atomic_store(&s_host_up, true);
+ }
+ 
+ void ble_transport_ll_deinit(void)
+ {
+ 	// transport may still be in used for other data (serial, Wi-Fi, ...)
++	atomic_store(&s_host_up, false);
++	while (atomic_load(&s_rx_busy)) {
++		g_h.funcs->_h_msleep(1);
++	}
+ }
+ #endif
+ 

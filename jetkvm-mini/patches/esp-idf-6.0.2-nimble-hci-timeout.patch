@@ -1,0 +1,51 @@
+diff --git a/components/bt/host/nimble/nimble/nimble/host/src/ble_hs_hci.c b/components/bt/host/nimble/nimble/nimble/host/src/ble_hs_hci.c
+index ded7974..0c3b072 100644
+--- a/components/bt/host/nimble/nimble/nimble/host/src/ble_hs_hci.c
++++ b/components/bt/host/nimble/nimble/nimble/host/src/ble_hs_hci.c
+@@ -589,6 +589,7 @@ ble_hs_hci_cmd_tx(uint16_t opcode, const void *cmd, uint8_t cmd_len,
+                   void *rsp, uint8_t rsp_len)
+ {
+     struct ble_hs_hci_ack ack;
++    int reset_reason = 0;
+     int rc;
+ 
+     BLE_HS_DBG_ASSERT(l_ble_hs_hci_ack == NULL);
+@@ -602,14 +603,14 @@ ble_hs_hci_cmd_tx(uint16_t opcode, const void *cmd, uint8_t cmd_len,
+     rc = ble_hs_hci_wait_for_ack();
+     if (rc != 0) {
+         BLE_HS_LOG(ERROR, "HCI wait for ack returned %d \n", rc);
+-        ble_hs_sched_reset(rc);
++        reset_reason = rc;
+         goto done;
+     }
+ 
+     rc = ble_hs_hci_process_ack(opcode, rsp, rsp_len, &ack);
+     if (rc != 0) {
+         BLE_HS_LOG(ERROR, "HCI process ack returned %d \n", rc);
+-        ble_hs_sched_reset(rc);
++        reset_reason = rc;
+         goto done;
+     }
+ 
+@@ -619,7 +620,7 @@ ble_hs_hci_cmd_tx(uint16_t opcode, const void *cmd, uint8_t cmd_len,
+     if (!rc && (ack.bha_params_len != rsp_len)) {
+         BLE_HS_LOG(ERROR, "Received status %d \n", rc);
+         rc = BLE_HS_ECONTROLLER;
+-        ble_hs_sched_reset(rc);
++        reset_reason = rc;
+         goto done;
+     }
+ done:
+@@ -633,6 +634,12 @@ done:
+     }
+ 
+     ble_hs_hci_unlock();
++
++    /* Only now: this takes the host lock, and a task that holds the host lock
++     * may be waiting for the HCI lock. */
++    if (reset_reason != 0) {
++        ble_hs_sched_reset(reset_reason);
++    }
+ #if MYNEWT_VAL(BLE_ERR_NAME)
+     esp_hci_err_to_name(rc, &opcode);
+ #endif

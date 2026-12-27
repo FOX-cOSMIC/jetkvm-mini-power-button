@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.22)
+include(${CMAKE_CURRENT_LIST_DIR}/../../firmware/idf-patches.cmake)
+set(EXTRA_COMPONENT_DIRS ${CMAKE_CURRENT_LIST_DIR}/../../firmware/components)
+set(COMPONENTS main)
+set(JETKVM_BOARD_VARIANT wifi)
+include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+project(pb_kvm_sim)
