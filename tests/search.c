@@ -311,6 +311,7 @@ static void press(const char *first, const char *second)
     sim.faulty = true;
     const int life = sim.device[KVM].life;
     tap(first);
+    if (finger && plan.count == 0 && !is("pressed")) broken("no fault, but the press fails: %s", answer);
     if (finger && plan.count == 0 && sim.finger_hold != 0) broken("the finger keeps the long hold time");
     if (second != NULL) {
         judge();

@@ -53,6 +53,8 @@ MISTAKES = {
     'restarts after each press': ('board', BOARD, [(
         '        ESP_LOGI(TAG, "press over,', '        esp_restart();\n        ESP_LOGI(TAG, "press over,')],
         'pairing.py relay_quiet 2', '1 restarts by itself'),
+    'late break goes unnoticed': ('kvm', CLIENT, [('return bot_set_hold(0, &answer) == 0 ?', 'return bot_set_hold(0, &answer) >= 0 ?')],
+        'pairing.py finger_odd 1 1 17', "press: 'pressed' instead of 'unclear'"),
     'press task hangs': ('board', BOARD, [HANGS], 'pairing.py guard_timer 2', None),
     'a day has a minute': ('board', BOARD, [('(24 * 3600 * 1000LL)', '60000')], 'pairing.py fresh_start 2', None),
     'fast clocks': ('kvm', BUTTON, [('#define JOB_MAX_MS 300000U', '#define JOB_MAX_MS 25000U'),

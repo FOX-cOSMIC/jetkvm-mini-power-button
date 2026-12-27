@@ -79,6 +79,7 @@ MISTAKES = {  # name: (file, right, wrong)
     'the list stays on the panel after a press': (BUTTON, '        s_found_count = 0;\n        (void)esp_timer_stop', '        (void)esp_timer_stop'),
     'the list stays on the panel after pairing': (BUTTON, '    s_found_count = 0; /* one stray tap in the old list would replace it */\n', ''),
     'the finger keeps the long hold time': (CLIENT, 'return bot_set_hold(0, &answer) == 0 ?', 'return (void)answer, true ?'),
+    'a long press of the finger is never confirmed': (CLIENT, 'return bot_set_hold(0, &answer) == 0 ?', 'return bot_set_hold(0, &answer) == 99 ?'),
     'a link that broke late in a long press goes unnoticed': (CLIENT, 'return bot_set_hold(0, &answer) == 0 ?', 'return bot_set_hold(0, &answer) >= 0 ?'),
     'the KVM hangs for ever with Bluetooth': (BUTTON, '    (void)esp_timer_start_once(s_job_timer, JOB_MAX_MS * 1000ULL);\n', ''),
 }

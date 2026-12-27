@@ -156,6 +156,13 @@ class Radio(link.LocalLink):
                 if item.controllers[side] is controller:
                     self._forget(item, side)
 
+    def lose_links(self, controller):
+        """The device notices at once that its links are over. The other side finds out in its own time."""
+        for item in self.links:
+            for side in ('c', 'p'):
+                if item.controllers[side] is controller and item.alive[side]:
+                    self._drop(item, side, CONNECTION_TIMEOUT)
+
     def _deliver(self, item, side):
         """One packet travels from `side` to the other side. True: it was heard there."""
         other = 'p' if side == 'c' else 'c'

@@ -992,8 +992,10 @@ async def finger_odd(w):
     if 'link breaks' in w.note:
         while not bot.presses and not pressing.done():
             await asyncio.sleep(0.05)
-        await asyncio.sleep(w.random.uniform(*((7, 10) if 'late' in w.note else (0.5, 5))))
+        await asyncio.sleep(w.random.uniform(*((8.5, 10) if 'late' in w.note else (0.5, 5))))
         w.radio.silence(6)
+        if 'late' in w.note:
+            w.radio.lose_links(bot.controller)  # or the arm would be down for the whole time before the finger knows
     expect('press', await pressing, wanted)
     done = [3000 if abs(ms - 3000) < SLACK_MS else ms for ms in (await w.lengths())[0]]
     if lengths is None:  # the arm went up with the link
