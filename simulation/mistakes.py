@@ -47,7 +47,7 @@ MISTAKES = {
     'a restart forgets the press': ('kvm', BUTTON, [('    set_last_press("unclear");\n', '')],
         'pairing.py kvm_power_cut 6', 'after the restart'),
     'no memory of presses': ('board', BOARD, [('    s_status.last_id = id;\n', '    s_status.last_id = 0;\n')],
-        'press.py cut 3 2', 'more than one press'),
+        'press.py cut 3 2', 'presses for 1 taps'),
     'guard timer missing': ('board', BOARD, [HANGS, ('    restart("the guard timer opened the relay");\n', '')],
         'pairing.py guard_timer 2', "relay: 'still closed' instead of 'open'"),
     'restarts after each press': ('board', BOARD, [(
