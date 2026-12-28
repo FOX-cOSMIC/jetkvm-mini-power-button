@@ -8,7 +8,7 @@ import json
 import sys
 import time
 
-from chips import PRESS_MS, SLACK_MS, emulator_stopped, expect, relay_presses
+from chips import PRESS_MS, SLACK_MS, emulator_stopped, expect, fits, relay_presses
 from pairing import allowance, BUSY, explain, honest, is_press, POOR, run_cases, World
 from paths import RUN
 
@@ -117,15 +117,17 @@ async def main():
     if rows:
         print(f'   links for each press: mean {sum(r.get("links", 0) for r in rows)/len(rows):.1f}, most {max(r.get("links", 0) for r in rows)}')
         print(f'   Bluetooth restarts: {sum(r.get("starts", 1) - 1 for r in rows)}')
+    whole = sorted(ms for ms in lengths if ms != -1)
     share = sum(r['said'] == wanted for r in rows) / len(rows) if rows else 0
     wrong = {
         'more than one press': sum(len(r['presses']) > 1 for r in rows),
         '"pressed" without a press': sum(r['said'] == 'pressed' and len(r['presses']) != 1 for r in rows),
         '"not pressed" or "refused" but pressed': sum(r['said'] not in ('pressed', 'unclear') and bool(r['presses']) for r in rows),
         # -1: the power was cut. The finger's arm may go up early with the link, but then "pressed" is wrong.
-        'wrong press length': sum(ms != -1 and abs(ms - target) > SLACK_MS and
+        'wrong press length': sum(ms != -1 and not fits(ms, target) and
                                   not (plan.get('bot') and r['said'] == 'unclear' and ms < target)
                                   for r in rows for ms in r['presses']),
+        'typical press length off': int(bool(whole) and abs(whole[len(whole) // 2] - target) > SLACK_MS),
         'pair with an error': len(done) - done.count(None),
         'planned pair without a result': pairs - len(counted),
         'more excused than allowed': int(len(excused) > allowance(range(pairs))),

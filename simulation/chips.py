@@ -19,6 +19,15 @@ from paths import REPO, WORK, tool
 
 PRESS_MS = {'power-short': 500, 'power-long': 11000}
 SLACK_MS = 60  # so much may a press differ from that
+LAG_MS = 150  # and so much longer may it be: when this computer is busy and an emulated board stands still for 0.1 s
+              # just as the relay should open, it opens that much later. It never makes a press shorter.
+
+
+def fits(ms, wanted):
+    """Whether a press of `ms` counts as one of the wanted length."""
+    return -SLACK_MS <= ms - wanted <= LAG_MS
+
+
 # what no log may contain unless the trial asked for it
 CRASH = re.compile(r'Guru Meditation|assert failed|abort\(\)|the guard timer opened the relay|@WRONG|'
                    r'Task watchdog got triggered')
