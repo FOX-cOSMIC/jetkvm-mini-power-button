@@ -401,6 +401,13 @@ await tap();
 await wait(35000); // the question from before is given up only then
 check("an old view, but a connection: pressed once", (await presses()) === 7);
 check("an old view, but a connection: confirmed", await seen("power_button_pressed"));
+await set("net.lose", "all");
+await wait(8000);
+await set("mini.presses", 8);
+await set("net.lose", "");
+check("an old view, and somebody else has pressed: nothing sent", (await tap()) === "");
+check("an old view, and somebody else has pressed: says so", await seen("power_button_not_pressed"));
+check("an old view, and somebody else has pressed: not pressed again", (await presses()) === 8);
 
 // The KVM keeps a result for ten minutes, but counts anew when it restarts, so it may keep it longer than the page
 await open(OLD);

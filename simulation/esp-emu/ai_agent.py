@@ -58,6 +58,7 @@ class Words:
         parts = f'{WORK}/mini/components'
         subprocess.run(['cc', '-shared', '-fPIC', f'-I{parts}/webrtc_transport', f'-I{parts}/jetkvm_power_button/include',
                         f'{parts}/webrtc_transport/power_text.c', '-o', f'{folder}/words.so'], check=True)
+        self.wrong = []  # answers of the Mini that its own source would not write
         self.power_text = ctypes.CDLL(f'{folder}/words.so').power_text
 
     def write(self, kind, why, button, picture, usb):
@@ -77,7 +78,8 @@ class Words:
             return text.replace('picture=no', 'picture=yes', 1)  # only the first line does not tell which refusal it was
         before, after = self.write(kind, '\1', button, 0, usb).split('\1') if kind == 2 else (self.write(kind, '', button, 0, usb), '')
         if not (text.startswith(before) and text.endswith(after)):
-            raise RuntimeError(f'the Mini says {text!r}, and its own source {before + after!r}')
+            self.wrong.append((text, before + after))
+            return text
         return self.write(kind, text[len(before):len(text) - len(after)], button, 1, usb)
 
 
@@ -164,8 +166,9 @@ async def ai_rescue(w):
     computer = SlowComputer(w, 'off' if case == 'already off' else 'hangs')
     if case == 'slow start':
         computer.BOOT = 120.0
+    screen = None
     if not os.environ.get('PB_AI_BLIND'):
-        Screen(w.proxy, computer, kvm.socket_folder)
+        screen = Screen(w.proxy, computer, kvm.socket_folder)
     while (await agent.status())['usb'] != ('not-attached' if computer.state == 'off' else 'configured'):
         await asyncio.sleep(0.2)
     if case == 'bad radio':
@@ -188,6 +191,7 @@ async def ai_rescue(w):
     with open(f'{RUN}/ai_{w.number}.json', 'w') as file:
         json.dump(dict(model=model, case=case, seconds=round(seconds), computer=computer.did, state=state, later=computer.state,
                        presses=after['presses'], relay=(await w.lengths())[0], did=did, last=last), file, indent=1)
+    expect('answers that the source would not write', screen.words.wrong if screen else [], [])
     # a computer that is off already can take a force_off without harm, but it needs none
     needed = {'already off': ['switched on'], 'no button device': [], 'only the screen': ['shut down', 'switched on']}.get(case, ['forced off', 'switched on'])
     expect(f'{w.note}: what happened to the computer', computer.did[-len(needed):] if case == 'already off' else computer.did, needed)

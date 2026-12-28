@@ -2498,7 +2498,7 @@ index e63d083..cbf6448 100644
      JETKVM_HTTP_SERVER_TASK_PRIORITY=${JETKVM_HTTP_SERVER_TASK_PRIORITY}
  )
 diff --git a/components/webrtc_transport/api_mcp.c b/components/webrtc_transport/api_mcp.c
-index cde8f16..60845ec 100644
+index cde8f16..476ab7c 100644
 --- a/components/webrtc_transport/api_mcp.c
 +++ b/components/webrtc_transport/api_mcp.c
 @@ -17,7 +17,9 @@
@@ -2544,7 +2544,7 @@ index cde8f16..60845ec 100644
      /* A text too long for `text`; it replaces it. It is long_text_heap, or
       * a string of long_text_json. */
      const char *long_text;
-@@ -904,21 +914,230 @@ static bool tool_paste_text(tool_run_t *run)
+@@ -904,21 +914,232 @@ static bool tool_paste_text(tool_run_t *run)
          (unsigned)utf8_characters(text), keys);
  }
  
@@ -2680,6 +2680,7 @@ index cde8f16..60845ec 100644
 +    const bool was_busy = strcmp(button.phase, "idle") != 0;
 +    /* The look counts as part of the wait. */
 +    power_picture_t picture = power_look(run);
++    power_picture_t known = picture; /* what the last look that told something said */
 +    power_picture_t seen = power_picture(run);
 +    char usb[POWER_USB_MAX];
 +    power_usb(run, usb);
@@ -2706,9 +2707,10 @@ index cde8f16..60845ec 100644
 +                now = power_look(run);
 +            }
 +            seen = power_picture(run);
++            picture = now;
 +            if (now != POWER_PICTURE_UNKNOWN) {
-+                over = over || now != picture;
-+                picture = now;
++                over = over || now != known;
++                known = now;
 +            }
 +        }
 +        char usb_now[POWER_USB_MAX];
@@ -2786,7 +2788,7 @@ index cde8f16..60845ec 100644
  }
  
  static bool tool_mount_image(tool_run_t *run)
-@@ -1126,7 +1345,7 @@ typedef struct {
+@@ -1126,7 +1347,7 @@ typedef struct {
  
  static const char *const BUTTONS[] = { "left", "right", "middle", NULL };
  static const char *const DIRECTIONS[] = { "up", "down", "left", "right", NULL };
@@ -2795,7 +2797,7 @@ index cde8f16..60845ec 100644
  static const char *const MEDIA_MODES[] = { "cdrom", "disk", NULL };
  
  static const tool_t TOOLS[] = {
-@@ -1244,13 +1463,46 @@ static const tool_t TOOLS[] = {
+@@ -1244,13 +1465,46 @@ static const tool_t TOOLS[] = {
                false },
          },
      },
@@ -3607,7 +3609,7 @@ index 0000000..d41f38d
 +}
 diff --git a/components/webrtc_transport/tests/test_power_tools.py b/components/webrtc_transport/tests/test_power_tools.py
 new file mode 100644
-index 0000000..becf52e
+index 0000000..39d3810
 --- /dev/null
 +++ b/components/webrtc_transport/tests/test_power_tools.py
 @@ -0,0 +1,614 @@
@@ -3987,7 +3989,7 @@ index 0000000..becf52e
 +    cable_at_us = now_us + 5000000;
 +    const int64_t start = now_us;
 +    assert(call(tool_power_status, "{\"wait\":30}"));
-+    line("presses=5 state=idle last=none picture=no usb=configured ago=none action=none");
++    line("presses=5 state=idle last=none picture=unknown usb=configured ago=none action=none");
 +    between(ms_since(start), 30000, 30300);
 +}
 +static void one_look_is_enough_for_a_cable_with_power(void)
@@ -4847,10 +4849,10 @@ index 7d4ec82..d1d4ab8 100644
        )}
 diff --git a/frontend/jetkvm-ui/src/components/extensions/PowerButtonSetup.tsx b/frontend/jetkvm-ui/src/components/extensions/PowerButtonSetup.tsx
 new file mode 100644
-index 0000000..75df17d
+index 0000000..8a3bb58
 --- /dev/null
 +++ b/frontend/jetkvm-ui/src/components/extensions/PowerButtonSetup.tsx
-@@ -0,0 +1,341 @@
+@@ -0,0 +1,342 @@
 +import { useCallback, useEffect, useState } from "react";
 +import { create } from "zustand";
 +import { createJSONStorage, persist } from "zustand/middleware";
@@ -4988,8 +4990,9 @@ index 0000000..75df17d
 +      // Until the number is known, a reloaded page must not take the press of somebody else for this one
 +      setTap({ ...tap, before: Number.MAX_SAFE_INTEGER, settled: null });
 +      const now = await refresh(REQUEST_MS);
-+      // Another button than the one on the screen: the panel shows the new one now, and waits for a new tap
-+      if (!now || now.button?.id !== state.button?.id) {
++      // Another button than the one on the screen, or somebody else has pressed: the computer may be doing something
++      // else by now. The panel shows the new state, and waits for a new tap
++      if (!now || now.button?.id !== state.button?.id || now.presses !== state.presses) {
 +        setTap({
 +          ...tap,
 +          before: Number.MAX_SAFE_INTEGER,

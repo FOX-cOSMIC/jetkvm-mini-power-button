@@ -362,8 +362,10 @@ async def rescued(w, kvm, agent, computer, case):
     """Lets the agent rescue the computer once, while something else goes wrong."""
     everything = case == 'everything'
     async def person():
-        """Sees the same and does the same, on the page. A tap goes with the number that the person saw, so the Mini refuses
-        it when the agent was faster, and the person looks again."""
+        """Sees the same and does the same, over the HTTP API. A tap goes with the number that the person saw, so the Mini
+        refuses it when the agent was faster, and the person looks again. The page has no number to send: it asks again
+        before a tap when its view is older than 5 seconds, and sends nothing if somebody has pressed since. The phone test
+        checks that."""
         for wanted, action in (('hangs', 'power-long'), ('off', 'power-short')):
             while computer.state != wanted:
                 await asyncio.sleep(0.05)

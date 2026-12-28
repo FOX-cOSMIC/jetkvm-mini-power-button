@@ -6,7 +6,7 @@ Spec: [2026-12-28-agent-rescue.md](../specs/2026-12-28-agent-rescue.md). Failing
 
 `power_status` (View; optional `wait`: integer, 0 to 30 seconds) and `power` (Control; `action`: `wake`, `press`, `force_off`; `presses`: integer) answer with text. Each text starts with one fixed line for programs:
 
-    presses=<n> state=<idle|pressing|searching|pairing|no-button> last=<pressed|not-pressed|unclear|refused|none> picture=<yes|no> usb=<state> ago=<seconds since the last press ended|none> action=<press|force_off|none>
+    presses=<n> state=<idle|pressing|searching|pairing|no-button> last=<pressed|not-pressed|unclear|refused|none> picture=<yes|no|unknown> usb=<state> ago=<seconds since the last press ended|none> action=<press|force_off|none>
 
 `power` writes `started` or `nothing-pressed` in front of that line. `action` is the last or the running press. The rest is for the agent.
 
