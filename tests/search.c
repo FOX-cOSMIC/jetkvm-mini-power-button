@@ -81,10 +81,45 @@ static const char *ask_kvm(const char *(*run)(const char *), const char *arg)
     return call.error;
 }
 
+/* An agent has no clock: what the KVM says about the time since the last press
+ * has to be right, or that it does not know. Compared at every look with what
+ * the looks before have seen. */
+static struct { uint32_t presses; int life; int64_t at, from, to; } clock_seen; /* the press ended between from and to; to 0: nobody saw it */
+static void check_seconds(void)
+{
+    jetkvm_power_button_state_t state;
+    jetkvm_power_button_state(&state);
+    const int life = sim.device[KVM].life;
+    const bool result = strcmp(state.phase, "idle") == 0 && state.last_press[0] != '\0';
+    const bool restarted = life != clock_seen.life, counted = state.presses != clock_seen.presses;
+    if (!result && state.seconds_ago != -1) broken("%d seconds since a press without a result", (int)state.seconds_ago);
+    if (strcmp(state.phase, "pressing") == 0) {
+        clock_seen.to = 0;
+        clock_seen.from = sim.now;
+    } else if (result && restarted && !counted) {
+        clock_seen.to = clock_seen.from = -1; /* from before the restart */
+    } else if (result && !restarted && (counted || clock_seen.to == 0)) {
+        clock_seen.from = counted ? clock_seen.at : clock_seen.from;
+        clock_seen.to = sim.now;
+    } else if (restarted) {
+        clock_seen.to = -2; /* pressed and started again since the last look: either can be right */
+    }
+    if (result && clock_seen.to == -1 && state.seconds_ago != -1) broken("%d seconds since a press before a restart", (int)state.seconds_ago);
+    if (result && clock_seen.to > 0 && (state.seconds_ago < 0 || state.seconds_ago * 1000LL > sim.now - clock_seen.from + 1000 ||
+                                        state.seconds_ago * 1000LL < sim.now - clock_seen.to - 1000)) {
+        broken("%d seconds since a press that ended %d to %d seconds ago", (int)state.seconds_ago,
+               (int)((sim.now - clock_seen.to) / 1000), (int)((sim.now - clock_seen.from) / 1000));
+    }
+    clock_seen.presses = state.presses;
+    clock_seen.life = life;
+    clock_seen.at = sim.now;
+}
+
 static const char *describe(const char *unused)
 {
     (void)unused;
     jetkvm_power_button_describe(panel, sizeof(panel));
+    check_seconds();
     return NULL;
 }
 static void look(void) { do (void)ask_kvm(describe, NULL); while (!call.over && sim.wrong[0] == '\0'); }
@@ -570,6 +605,8 @@ static void play(const struct scenario *scenario)
     sim_begin(&start[scenario->paired][KVM], &start[scenario->paired][BOARD], (uint64_t)scenario->paired);
     steps = 0;
     hesitation_ms = 0;
+    memset(&clock_seen, 0, sizeof(clock_seen));
+    clock_seen.life = -1;
     scenario->play();
     runs++;
 }

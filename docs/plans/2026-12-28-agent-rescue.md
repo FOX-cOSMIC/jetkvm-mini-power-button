@@ -4,15 +4,15 @@ Spec: [2026-12-28-agent-rescue.md](../specs/2026-12-28-agent-rescue.md). Failing
 
 ## Contract between the steps
 
-`power_status` (View, no parameters) and `power` (Control; `action`: `wake`, `press`, `force_off`; `presses`: integer) answer with text. Each text starts with one fixed line for programs:
+`power_status` (View; optional `wait`: integer, 0 to 30 seconds) and `power` (Control; `action`: `wake`, `press`, `force_off`; `presses`: integer) answer with text. Each text starts with one fixed line for programs:
 
-    presses=<n> state=<idle|pressing|searching|pairing|no-button> last=<pressed|not-pressed|unclear|refused|none> picture=<yes|no> usb=<state>
+    presses=<n> state=<idle|pressing|searching|pairing|no-button> last=<pressed|not-pressed|unclear|refused|none> picture=<yes|no> usb=<state> ago=<seconds since the last press ended|none>
 
 `power` writes `started` or `nothing-pressed` in front of that line. The rest is for the agent.
 
 ## Steps
 
-1. **Firmware: tools and roles** (checks 1 to 6). `jetkvm_power_button_press(action, expected)`, `setATXPowerAction` with optional `presses`, role lists in `api_core.c`, the two tools in `api_mcp.c`, `docs/api.md`. Host tests next to JetKVM's.
+1. **Firmware: tools and roles** (checks 1 to 6). `jetkvm_power_button_press(action, expected)`, `setATXPowerAction` with `presses` (needed over the HTTP API), role lists in `api_core.c`, the two tools in `api_mcp.c`, `docs/api.md`. Host tests next to JetKVM's.
 2. **Firmware: Wi-Fi and Bluetooth take turns** (check 10). A lock in `jetkvm_c5_wifi.c` around every search and join on one side and `bt_acquire`/`bt_release` on the other, with an upper limit on both sides. Delete the "pending" record after a refused pairing instead of writing zeros.
 3. **Patch and build.** Regenerate `jetkvm-mini/power-button.patch`, build the image, run `tests/run.sh`.
 4. **Simulation: MCP client and computer** (checks 1 to 7). An MCP client for `RealMini`, a computer that reacts to the relay (runs, hangs, off, starts; off after 4 seconds of holding, on after a short press), a proxy that loses or doubles HTTP answers.

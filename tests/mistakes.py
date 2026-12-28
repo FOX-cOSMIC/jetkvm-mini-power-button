@@ -88,6 +88,9 @@ MISTAKES = {  # name: (file, right, wrong)
     'a tap does nothing when the flash takes nothing': (BUTTON, 'if (saved || !s_once) pb_client_press', 'if (saved) pb_client_press'),
     'a refused call takes the last result with it': (BUTTON, '        error = "The number of presses has changed";\n',
         '        error = "The number of presses has changed";\n        s_last_press[0] = \'\\0\';\n'),
+    'nobody learns how long ago the press was': (BUTTON, '    s_press_ended_us = esp_timer_get_time();\n', ''),
+    'after a restart the KVM makes up how long ago the press was': (BUTTON,
+        "if (state->last_press[0] != '\\0' && s_press_ended_us >= 0) {", "if (state->last_press[0] != '\\0') {"),
     'the KVM hangs for ever with Bluetooth': (BUTTON, '    (void)esp_timer_start_once(s_job_timer, JOB_MAX_MS * 1000ULL);\n', ''),
 }
 

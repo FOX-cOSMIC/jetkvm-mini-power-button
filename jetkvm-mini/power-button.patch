@@ -68,10 +68,10 @@ index 8d04ed2..3e2e890 100644
                                 const cJSON *params,
                                 rpc_dispatch_result_t *dispatch);
 diff --git a/components/control_protocol/include/jetkvm_control.h b/components/control_protocol/include/jetkvm_control.h
-index d2eddce..6e56dc4 100644
+index d2eddce..c0a6b82 100644
 --- a/components/control_protocol/include/jetkvm_control.h
 +++ b/components/control_protocol/include/jetkvm_control.h
-@@ -1582,6 +1582,16 @@ typedef struct {
+@@ -1582,6 +1582,17 @@ typedef struct {
      jetkvm_storage_download_context_t storage_download;
      jetkvm_wake_host_fn wake_host;
      jetkvm_send_wol_fn send_wol;
@@ -81,6 +81,7 @@ index d2eddce..6e56dc4 100644
 +        const char *(*show)(bool shown);
 +        const char *(*search)(void);
 +        const char *(*pair)(const char *id);
++        /** NULL where a caller must say the number of presses it has read. */
 +        const char *(*press)(const char *action);
 +        const char *(*press_once)(const char *action, uint32_t presses);
 +        void (*describe)(char *json, size_t size);
@@ -108,10 +109,10 @@ index 8e5296a..5a7ded5 100644
      { "getKeyboardMacros", rpc_get_keyboard_macros },
 diff --git a/components/control_protocol/rpc_power.c b/components/control_protocol/rpc_power.c
 new file mode 100644
-index 0000000..ba81253
+index 0000000..a0309a0
 --- /dev/null
 +++ b/components/control_protocol/rpc_power.c
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,120 @@
 +/*
 + * SPDX-FileCopyrightText: 2026
 + * SPDX-License-Identifier: MIT
@@ -177,18 +178,25 @@ index 0000000..ba81253
 +    return true;
 +}
 +
-+/* JetKVM's own page sends no "presses". A caller that may repeat its call does. */
++/* JetKVM's own page sends no "presses". The HTTP API has no plain press: its
++ * calls run one after the other, so one can press long after it was sent, and
++ * a client that gets no answer sends it again. */
 +bool rpc_set_atx_power_action(const jetkvm_control_context_t *context, const cJSON *params,
 +                              rpc_dispatch_result_t *dispatch)
 +{
 +    const char *action = text_param(params, "action");
-+    if (action == NULL || context->power_button.press == NULL) {
++    if (action == NULL || context->power_button.press_once == NULL) {
 +        return set_invalid_hid_params(dispatch, "action expected");
 +    }
 +    const cJSON *presses = rpc_param(params, "presses");
++    if (presses == NULL && context->power_button.press == NULL) {
++        return set_invalid_hid_params(dispatch,
++            "presses expected: nothing was pressed. Read presses with getPowerButton and pass it on, "
++            "so that a call that comes late or twice does not press again");
++    }
 +    if (presses == NULL) return answer(dispatch, context->power_button.press(action));
 +    int64_t count;
-+    if (context->power_button.press_once == NULL || !json_integer_in_range(presses, 0, UINT32_MAX, &count)) {
++    if (!json_integer_in_range(presses, 0, UINT32_MAX, &count)) {
 +        return set_invalid_hid_params(dispatch, "presses must be a whole number");
 +    }
 +    return answer(dispatch, context->power_button.press_once(action, (uint32_t)count));
@@ -303,10 +311,10 @@ index 0eb2081..71e1d2e 100644
  }
 diff --git a/components/control_protocol/tests/test_power_button.c b/components/control_protocol/tests/test_power_button.c
 new file mode 100644
-index 0000000..26a6e2a
+index 0000000..1b35110
 --- /dev/null
 +++ b/components/control_protocol/tests/test_power_button.c
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,130 @@
 +/* Power button RPC vectors. main() in test_jetkvm_control.c runs
 + * test_power_button(). The panel in the browser uses exactly these calls. */
 +#include <assert.h>
@@ -361,7 +369,7 @@ index 0000000..26a6e2a
 +
 +static void expect(const jetkvm_control_context_t *context, const char *call, const char *answer)
 +{
-+    char request[256], expected[256], actual[2048];
++    char request[256], expected[512], actual[2048];
 +    size_t length = 0;
 +    (void)snprintf(request, sizeof(request), "{\"jsonrpc\":\"2.0\",%s,\"id\":7}", call);
 +    (void)snprintf(expected, sizeof(expected), "{\"jsonrpc\":\"2.0\",\"id\":7,%s}", answer);
@@ -420,6 +428,21 @@ index 0000000..26a6e2a
 +    expect(&context, "\"method\":\"setATXPowerAction\",\"params\":{\"action\":\"power-short\"}",
 +           "\"error\":{\"code\":-32603,\"message\":\"Internal error\",\"data\":\"Busy\"}");
 +    s_refusal = NULL;
++
++    /* The HTTP API: a call can wait behind another one, or come twice. */
++    jetkvm_control_context_t api = context;
++    api.power_button.press = NULL;
++    s_last[0] = '\0';
++    expect(&api, "\"method\":\"setATXPowerAction\",\"params\":{\"action\":\"power-short\"}",
++           "\"error\":{\"code\":-32602,\"message\":\"Invalid params\",\"data\":\"presses expected: nothing was pressed. "
++           "Read presses with getPowerButton and pass it on, so that a call that comes late or twice does not press again\"}");
++    assert(s_last[0] == '\0');
++    expect(&api, "\"method\":\"setATXPowerAction\",\"params\":{\"action\":\"power-short\",\"presses\":4}", "\"result\":null");
++    assert(strcmp(s_last, "press power-short once after 4") == 0);
++    /* A device without a button. */
++    const jetkvm_control_context_t none = { 0 };
++    expect(&none, "\"method\":\"setATXPowerAction\",\"params\":{\"action\":\"power-short\"}",
++           "\"error\":{\"code\":-32602,\"message\":\"Invalid params\",\"data\":\"action expected\"}");
 +    puts("Power button RPCs: OK");
 +}
 diff --git a/components/device_api/device_contract.c b/components/device_api/device_contract.c
@@ -514,6 +537,37 @@ index 61bf5d5..ac784d4 100644
      assert(refused(JETKVM_API_ROLE_CONTROL, "setNetworkSettings", &error));
      assert(!refused(JETKVM_API_ROLE_ADMIN, "setNetworkSettings", &error));
      assert(!refused(JETKVM_API_ROLE_ADMIN, "factoryReset", &error));
+diff --git a/components/jetkvm_c5_wifi/CMakeLists.txt b/components/jetkvm_c5_wifi/CMakeLists.txt
+index 4ccadb8..e94c50d 100644
+--- a/components/jetkvm_c5_wifi/CMakeLists.txt
++++ b/components/jetkvm_c5_wifi/CMakeLists.txt
+@@ -9,12 +9,14 @@ endif()
+ 
+ if(JETKVM_BOARD_VARIANT STREQUAL "wifi")
+     idf_component_register(
+-        SRCS "jetkvm_c5_wifi.c" "wifi_network_list.c" "wifi_join_failure.c" "wifi_access_point.c"
++        SRCS "jetkvm_c5_wifi.c" "wifi_network_list.c" "wifi_join_failure.c" "wifi_link_watch.c"
++            "wifi_access_point.c"
+         INCLUDE_DIRS "include"
+         REQUIRES esp_hosted esp_wifi esp_wifi_remote jetkvm_board_config
+             jetkvm_board_network jetkvm_network_settings nvs_flash
+         PRIV_REQUIRES esp_app_format esp_driver_gpio esp_event esp_hw_support esp_netif heap
+-            espressif__cjson espressif__network_provisioning bt jetkvm_factory_reset protocomm
++            espressif__cjson espressif__network_provisioning bt jetkvm_factory_reset lwip
++            protocomm
+         EMBED_FILES ${_jetkvm_c5_embed_files}
+     )
+ 
+@@ -34,7 +36,8 @@ if(JETKVM_BOARD_VARIANT STREQUAL "wifi")
+         JETKVM_WIFI_SETUP_LOG_CODE=${JETKVM_WIFI_SETUP_LOG_CODE})
+ else()
+     idf_component_register(
+-        SRCS "jetkvm_c5_wifi.c" "wifi_network_list.c" "wifi_join_failure.c" "wifi_access_point.c"
++        SRCS "jetkvm_c5_wifi.c" "wifi_network_list.c" "wifi_join_failure.c" "wifi_link_watch.c"
++            "wifi_access_point.c"
+         INCLUDE_DIRS "include"
+         # The initial minimal-build dependency scan does not receive the
+         # project-specific board-variant cache value. Keep common IDF
 diff --git a/components/jetkvm_c5_wifi/include/jetkvm_c5_wifi.h b/components/jetkvm_c5_wifi/include/jetkvm_c5_wifi.h
 index b6fe086..819f209 100644
 --- a/components/jetkvm_c5_wifi/include/jetkvm_c5_wifi.h
@@ -531,19 +585,78 @@ index b6fe086..819f209 100644
  /* Cached state; changing the band reconnects asynchronously after the RPC reply. */
  bool jetkvm_c5_wifi_get_settings(jetkvm_wifi_settings_t *settings, void *ctx);
  const char *jetkvm_c5_wifi_set_band(jetkvm_wifi_band_t band, void *ctx);
+diff --git a/components/jetkvm_c5_wifi/include/wifi_link_watch.h b/components/jetkvm_c5_wifi/include/wifi_link_watch.h
+new file mode 100644
+index 0000000..3367b50
+--- /dev/null
++++ b/components/jetkvm_c5_wifi/include/wifi_link_watch.h
+@@ -0,0 +1,31 @@
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/* Whether a Wi-Fi connection is dead although the radio believes in it: no
++ * disconnect comes, and nothing gets through. A router that restarts without
++ * telling its clients leaves such a connection. Independent of ESP-IDF so the
++ * host tests run the same code. */
++
++/* The caller asks the gateway every 10 seconds, so this is 3 minutes. */
++#define WIFI_LINK_SILENT_MAX 18U
++
++/* Starts as {0}. */
++typedef struct {
++    uint32_t join;
++    uint32_t gateway;
++    unsigned silent;
++    bool proven;
++} wifi_link_watch_t;
++
++/* Call it before each question to the gateway. `join` is another number after
++ * each join, `address` says whether the interface has an IPv4 address, and
++ * `answered` whether `gateway` has answered since the last call.
++ *
++ * True after WIFI_LINK_SILENT_MAX calls in a row without an answer, but only
++ * if this gateway has answered since the join: many never answer an echo
++ * request. An interface that has lost its address needs no such proof, because
++ * nobody can reach it anyway. After true, the watch starts afresh. */
++bool wifi_link_watch_dead(wifi_link_watch_t *watch, uint32_t join, bool address,
++                          uint32_t gateway, bool answered);
 diff --git a/components/jetkvm_c5_wifi/jetkvm_c5_wifi.c b/components/jetkvm_c5_wifi/jetkvm_c5_wifi.c
-index fb0cfa3..dad9ddf 100644
+index fb0cfa3..0fdccdb 100644
 --- a/components/jetkvm_c5_wifi/jetkvm_c5_wifi.c
 +++ b/components/jetkvm_c5_wifi/jetkvm_c5_wifi.c
-@@ -22,6 +22,7 @@
+@@ -21,7 +21,9 @@
+ #include "esp_loader.h"
  #include "esp_log.h"
  #include "esp_netif.h"
++#include "esp_netif_net_stack.h"
  #include "esp_random.h"
 +#include "esp_system.h"
  #include "esp_wifi.h"
  #include "freertos/FreeRTOS.h"
  #include "freertos/idf_additions.h"
-@@ -58,6 +59,15 @@
+@@ -30,6 +32,11 @@
+ #include "host/ble_att.h"
+ #include "host/ble_gap.h"
+ #include "host/ble_hs.h"
++#include "lwip/icmp.h"
++#include "lwip/inet_chksum.h"
++#include "lwip/ip.h"
++#include "lwip/raw.h"
++#include "lwip/tcpip.h"
+ #include "jetkvm_board_network.h"
+ #include "jetkvm_factory_reset.h"
+ #include "jetkvm_network_settings.h"
+@@ -40,6 +47,7 @@
+ #include "protocomm_security.h"
+ #include "wifi_access_point.h"
+ #include "wifi_join_failure.h"
++#include "wifi_link_watch.h"
+ #include "wifi_network_list.h"
+ 
+ /* The web UI list keeps the strongest 32 SSIDs; saved networks are
+@@ -58,6 +66,15 @@
  #define C5_PROV_CONNECT_ATTEMPTS 5U
  #define C5_PROV_NAME_CAPACITY 16U
  #define C5_STATUS_UPDATE_MS 10000U
@@ -559,7 +672,7 @@ index fb0cfa3..dad9ddf 100644
  #define C5_STATUS_TASK_STACK_BYTES (16U * 1024U)
  #define C5_STATUS_TASK_CORE 0
  /* The connection task writes NVS, so its stack must be in internal RAM. */
-@@ -187,8 +197,6 @@ static bool s_wifi_started;
+@@ -187,8 +204,6 @@ static bool s_wifi_started;
  static bool s_c5_wifi_ready;
  static bool s_provisioning_manager_initialized;
  static bool s_provisioning_active;
@@ -568,7 +681,25 @@ index fb0cfa3..dad9ddf 100644
  /* The factory MAC that the station took this boot (jetkvm_mac_address.h);
   * the BLE controller takes it too. */
  static bool s_factory_mac_in_use;
-@@ -872,26 +880,110 @@ cleanup:
+@@ -236,6 +251,8 @@ static wifi_saved_network_t s_connect_request;
+ #define C5_NOTIFY_AP_EVENT (1U << 14)
+ /* c5_conn_collect handles this one itself; it is never pending. */
+ #define C5_NOTIFY_PROV_SAVE (1U << 15)
++/* The gateway no longer answers (c5_watch_connection). */
++#define C5_NOTIFY_LINK_DEAD (1U << 16)
+ /* Requests that end a join, a wait on the current network or a scan. */
+ #define C5_NOTIFY_COMMANDS \
+     (C5_NOTIFY_BAND | C5_NOTIFY_CONNECT_NOW | C5_NOTIFY_SETUP_START | C5_NOTIFY_AP_START)
+@@ -252,6 +269,8 @@ static uint16_t s_disconnect_reason;
+ /* The AP admitted the station (WIFI_EVENT_STA_CONNECTED) and no disconnect
+  * came since: a join that times out now waits for DHCP. */
+ static bool s_station_associated;
++/* Goes up each time the AP admits the station. */
++static uint32_t s_station_joins;
+ static bool s_ble_central_connected;
+ /* When the last phone disconnected from BLE setup. */
+ static TickType_t s_ble_central_left_at;
+@@ -872,26 +891,110 @@ cleanup:
      return result;
  }
  
@@ -694,7 +825,7 @@ index fb0cfa3..dad9ddf 100644
  }
  
  /* Firmware before the saved-network list (0.5.6 and older) reads one
-@@ -1326,7 +1418,7 @@ static void c5_wifi_event_handler(void *argument, esp_event_base_t event_base,
+@@ -1326,7 +1429,7 @@ static void c5_wifi_event_handler(void *argument, esp_event_base_t event_base,
              } else {
                  s_provisioning_manager_initialized = false;
              }
@@ -703,15 +834,16 @@ index fb0cfa3..dad9ddf 100644
              c5_conn_notify(C5_NOTIFY_PROV_END);
              break;
          }
-@@ -1388,6 +1480,7 @@ static void c5_wifi_event_handler(void *argument, esp_event_base_t event_base,
+@@ -1388,6 +1491,8 @@ static void c5_wifi_event_handler(void *argument, esp_event_base_t event_base,
              return;
          }
          if (event_id == WIFI_EVENT_STA_CONNECTED) {
 +            c5_search_end(); /* the wait for an address needs no turn */
++            (void)__atomic_add_fetch(&s_station_joins, 1U, __ATOMIC_ACQ_REL);
              __atomic_store_n(&s_station_associated, true, __ATOMIC_RELEASE);
              /* A radio stop (a band switch, hotspot mode) removes the station
               * from lwIP, which clears lwIP's default interface, and IDF does
-@@ -1499,6 +1592,18 @@ void jetkvm_c5_wifi_pause_link_details(bool paused)
+@@ -1499,6 +1604,102 @@ void jetkvm_c5_wifi_pause_link_details(bool paused)
      }
  }
  
@@ -727,10 +859,94 @@ index fb0cfa3..dad9ddf 100644
 +    }
 +}
 +
++/* The watch over the connection asks the gateway for an ICMP echo. lwIP's own
++ * task notes the answer, however late it comes, so no task waits for it. */
++#define C5_ECHO_ID 0x4a4bU
++static uint32_t s_echo_gateway;
++static bool s_echo_answered;
++
++static u8_t c5_echo_received(void *arg, struct raw_pcb *pcb, struct pbuf *packet,
++                             const ip_addr_t *from)
++{
++    (void)arg;
++    (void)pcb;
++    struct icmp_echo_hdr echo;
++    if (ip_2_ip4(from)->addr == s_echo_gateway &&
++        pbuf_copy_partial(packet, &echo, sizeof(echo), ip_current_header_tot_len()) ==
++            sizeof(echo) &&
++        ICMPH_TYPE(&echo) == ICMP_ER && echo.id == C5_ECHO_ID) {
++        __atomic_store_n(&s_echo_answered, true, __ATOMIC_RELEASE);
++    }
++    return 0; /* lwIP goes on with the packet */
++}
++
++/* A request that cannot be sent counts as one without an answer: a dead
++ * connection can also fill the way to the radio chip. */
++static void c5_ask_gateway(const esp_netif_ip_info_t *ip)
++{
++    static struct raw_pcb *pcb;
++    static uint16_t number;
++    struct icmp_echo_hdr echo = {.id = C5_ECHO_ID, .seqno = ++number};
++    ICMPH_TYPE_SET(&echo, ICMP_ECHO);
++    echo.chksum = inet_chksum(&echo, sizeof(echo));
++    ip_addr_t from = {0}, to = {0};
++    ip_addr_copy_from_ip4(from, ip->ip);
++    ip_addr_copy_from_ip4(to, ip->gw);
++
++    LOCK_TCPIP_CORE();
++    if (pcb == NULL) {
++        pcb = raw_new(IP_PROTO_ICMP);
++        if (pcb != NULL) raw_recv(pcb, c5_echo_received, NULL);
++    }
++    struct pbuf *packet = pcb != NULL ? pbuf_alloc(PBUF_IP, sizeof(echo), PBUF_RAM) : NULL;
++    if (packet != NULL) {
++        memcpy(packet->payload, &echo, sizeof(echo));
++        s_echo_gateway = ip->gw.addr;
++        /* Out of the station itself, whatever route a VPN has added. */
++        (void)raw_sendto_if_src(pcb, packet, &to, esp_netif_get_netif_impl(s_station), &from);
++        pbuf_free(packet);
++    }
++    UNLOCK_TCPIP_CORE();
++}
++
++/* The radio chip can believe in a connection that is dead, for example when
++ * the router has started again without telling its clients. No disconnect
++ * comes then, and the KVM would stay off the network until the router
++ * restarts. So a gateway that has answered and is silent for 3 minutes makes
++ * the connection task join again. Not while somebody else needs the radio:
++ * the count then stands still.
++ *
++ * A download, such as a firmware update, cannot set this off: its data comes
++ * through the same gateway, one late answer in 3 minutes is enough, and a
++ * gateway that stops answering for good costs one new join. */
++static void c5_watch_connection(void)
++{
++    static wifi_link_watch_t watch;
++    if (!__atomic_load_n(&s_station_associated, __ATOMIC_ACQUIRE) ||
++        __atomic_load_n(&s_provisioning_active, __ATOMIC_ACQUIRE) ||
++        __atomic_load_n(&s_ap_wanted, __ATOMIC_ACQUIRE) ||
++        __atomic_load_n(&s_scan_active, __ATOMIC_ACQUIRE) ||
++        __atomic_load_n(&s_link_details_paused, __ATOMIC_ACQUIRE) ||
++        c5_button_has_bluetooth()) {
++        return;
++    }
++    esp_netif_ip_info_t ip = {0};
++    (void)esp_netif_get_ip_info(s_station, &ip);
++    const bool answered = __atomic_exchange_n(&s_echo_answered, false, __ATOMIC_ACQ_REL);
++    if (wifi_link_watch_dead(&watch, __atomic_load_n(&s_station_joins, __ATOMIC_ACQUIRE),
++                             ip.ip.addr != 0U, ip.gw.addr, answered)) {
++        ESP_LOGW(TAG, "The Wi-Fi connection is dead (%s); joining again",
++                 ip.ip.addr != 0U ? "the gateway no longer answers" : "no address");
++        c5_conn_notify(C5_NOTIFY_LINK_DEAD);
++    } else if (ip.ip.addr != 0U && ip.gw.addr != 0U) {
++        c5_ask_gateway(&ip);
++    }
++}
++
  static void c5_refresh_link_details(void)
  {
      static uint8_t last_channel;
-@@ -1506,14 +1611,15 @@ static void c5_refresh_link_details(void)
+@@ -1506,14 +1707,15 @@ static void c5_refresh_link_details(void)
          __atomic_load_n(&s_link_details_paused, __ATOMIC_ACQUIRE)) {
          return;
      }
@@ -750,7 +966,19 @@ index fb0cfa3..dad9ddf 100644
          return;
      }
      portENTER_CRITICAL(&s_settings_lock);
-@@ -1669,6 +1775,19 @@ static int c5_gap_event_listener(struct ble_gap_event *event, void *arg)
+@@ -1543,7 +1745,10 @@ static void c5_status_task(void *argument)
+     (void)argument;
+     for (;;) {
+         c5_refresh_link_details();
+-        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(C5_STATUS_UPDATE_MS));
++        /* Woken early, the gateway has not had its 10 seconds yet. */
++        if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(C5_STATUS_UPDATE_MS)) == 0U) {
++            c5_watch_connection();
++        }
+     }
+ }
+ 
+@@ -1669,6 +1874,19 @@ static int c5_gap_event_listener(struct ble_gap_event *event, void *arg)
      return 0;
  }
  
@@ -770,26 +998,26 @@ index fb0cfa3..dad9ddf 100644
  static esp_err_t c5_start_ble_provisioning(void)
  {
      s_pending_station_config_valid = false;
-@@ -1682,27 +1801,15 @@ static esp_err_t c5_start_ble_provisioning(void)
+@@ -1682,27 +1900,15 @@ static esp_err_t c5_start_ble_provisioning(void)
                       esp_err_to_name(mac_error));
          }
      }
 -    esp_err_t error = esp_hosted_bt_controller_init();
-+    esp_err_t error = c5_start_bt_controller(BT_WIFI_SETUP);
-     if (error != ESP_OK) {
+-    if (error != ESP_OK) {
 -        ESP_LOGE(TAG, "C5 BLE controller init failed: %s",
 -                 esp_err_to_name(error));
-         return error;
-     }
+-        return error;
+-    }
 -    s_bt_controller_initialized = true;
 -
 -    error = esp_hosted_bt_controller_enable();
--    if (error != ESP_OK) {
++    esp_err_t error = c5_start_bt_controller(BT_WIFI_SETUP);
+     if (error != ESP_OK) {
 -        ESP_LOGE(TAG, "C5 BLE controller enable failed: %s",
 -                 esp_err_to_name(error));
 -        c5_stop_bt_controller();
--        return error;
--    }
+         return error;
+     }
 -    s_bt_controller_enabled = true;
  
      uint8_t mac[6] = {0};
@@ -800,7 +1028,7 @@ index fb0cfa3..dad9ddf 100644
          return error;
      }
      (void)snprintf(s_provisioning_name, sizeof(s_provisioning_name),
-@@ -1734,7 +1841,7 @@ static esp_err_t c5_start_ble_provisioning(void)
+@@ -1734,7 +1940,7 @@ static esp_err_t c5_start_ble_provisioning(void)
          c5_pop_forget();
          ESP_LOGE(TAG, "BLE provisioning service start failed: %s",
                   esp_err_to_name(error));
@@ -809,15 +1037,38 @@ index fb0cfa3..dad9ddf 100644
          return error;
      }
      s_wifi_started = true;
-@@ -1927,6 +2034,7 @@ static c5_join_result_t c5_join(const wifi_saved_network_t *network, uint8_t cha
+@@ -1852,6 +2058,10 @@ static void c5_conn_disconnect(void)
+     c5_conn_clear(C5_NOTIFY_DISCONNECTED);
+     (void)esp_wifi_disconnect();
+     (void)c5_conn_wait(C5_NOTIFY_DISCONNECTED, 3000U);
++    /* Also without the event: a station that counts as connected for ever is
++     * never looked after again. */
++    __atomic_store_n(&s_station_connected, false, __ATOMIC_RELEASE);
++    __atomic_store_n(&s_station_associated, false, __ATOMIC_RELEASE);
+     c5_conn_clear(C5_NOTIFY_DISCONNECTED | C5_NOTIFY_GOT_IP);
+ }
+ 
+@@ -1921,13 +2131,18 @@ static c5_join_result_t c5_join(const wifi_saved_network_t *network, uint8_t cha
+     /* Static IPv4 belongs to one network; set the IPv4 mode before joining. */
+     jetkvm_network_settings_set_wifi_network(ssid);
+ 
++    /* A station that has only lost its address is still connected, and the
++     * radio chip joins nothing before it has left. */
++    if (__atomic_load_n(&s_station_associated, __ATOMIC_ACQUIRE)) c5_conn_disconnect();
++
+     c5_join_result_t result = C5_JOIN_FAILED;
+     wifi_join_failure_t why = {.kind = WIFI_JOIN_OTHER, .reason = 0};
+     uint16_t first_reason = 0;
      for (unsigned attempt = 0; attempt < 2U; ++attempt) {
          result = C5_JOIN_FAILED;
          why = (wifi_join_failure_t){.kind = WIFI_JOIN_OTHER, .reason = 0};
+-        c5_conn_clear(C5_NOTIFY_GOT_IP | C5_NOTIFY_DISCONNECTED);
 +        c5_search_begin();
-         c5_conn_clear(C5_NOTIFY_GOT_IP | C5_NOTIFY_DISCONNECTED);
++        c5_conn_clear(C5_NOTIFY_GOT_IP | C5_NOTIFY_DISCONNECTED | C5_NOTIFY_LINK_DEAD);
          esp_err_t error = esp_wifi_set_config(WIFI_IF_STA, &config);
          if (error == ESP_OK) {
-@@ -1938,6 +2046,7 @@ static c5_join_result_t c5_join(const wifi_saved_network_t *network, uint8_t cha
+             error = esp_wifi_connect();
+@@ -1938,6 +2153,7 @@ static c5_join_result_t c5_join(const wifi_saved_network_t *network, uint8_t cha
          }
          uint32_t bits = c5_conn_wait(C5_NOTIFY_GOT_IP | C5_NOTIFY_DISCONNECTED |
                                       C5_NOTIFY_COMMANDS, C5_JOIN_TIMEOUT_MS);
@@ -825,7 +1076,7 @@ index fb0cfa3..dad9ddf 100644
          c5_conn_clear(bits & (C5_NOTIFY_GOT_IP | C5_NOTIFY_DISCONNECTED));
          if ((bits & C5_NOTIFY_GOT_IP) != 0U &&
              __atomic_load_n(&s_station_connected, __ATOMIC_ACQUIRE)) {
-@@ -2005,6 +2114,7 @@ static c5_join_result_t c5_join(const wifi_saved_network_t *network, uint8_t cha
+@@ -2005,6 +2221,7 @@ static c5_join_result_t c5_join(const wifi_saved_network_t *network, uint8_t cha
          config.sta.channel = 0;
          config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
      }
@@ -833,7 +1084,7 @@ index fb0cfa3..dad9ddf 100644
      memset(&config, 0, sizeof(config));
      if (result == C5_JOIN_OK) {
          jetkvm_board_network_set_wifi_joining(NULL);
-@@ -2049,10 +2159,16 @@ static wifi_network_security_t c5_security(wifi_auth_mode_t authmode)
+@@ -2049,20 +2266,31 @@ static wifi_network_security_t c5_security(wifi_auth_mode_t authmode)
   * result would end this wait with a partial list. Setup started from the
   * menu also stops it, so the device leaves for setup at once, and so does a
   * start of access point mode. `config` selects what to scan (NULL: every
@@ -851,7 +1102,15 @@ index fb0cfa3..dad9ddf 100644
      c5_conn_clear(C5_NOTIFY_SCAN_DONE | C5_NOTIFY_BLE_CENTRAL);
      for (unsigned attempt = 1; attempt <= C5_SCAN_RETRY_COUNT; ++attempt) {
          error = esp_wifi_scan_start(config, false);
-@@ -2063,6 +2179,7 @@ static esp_err_t c5_scan_start_and_wait(const wifi_scan_config_t *config, bool s
+-        if (error != ESP_ERR_WIFI_STATE || attempt == C5_SCAN_RETRY_COUNT) {
++        if ((error != ESP_ERR_WIFI_STATE && error != ESP_ERR_WIFI_NOT_STARTED) ||
++            attempt == C5_SCAN_RETRY_COUNT) {
+             break;
+         }
++        /* A radio restart that failed half-way leaves the station stopped, and
++         * nobody else would start it again. */
++        if (error == ESP_ERR_WIFI_NOT_STARTED) (void)c5_station_start();
+         ESP_LOGW(TAG, "scan not ready, retry %u/%u", attempt, C5_SCAN_RETRY_COUNT);
          vTaskDelay(pdMS_TO_TICKS(C5_SCAN_RETRY_DELAY_MS));
      }
      if (error != ESP_OK) {
@@ -859,7 +1118,7 @@ index fb0cfa3..dad9ddf 100644
          return error;
      }
      uint32_t wake = C5_NOTIFY_SCAN_DONE | C5_NOTIFY_SETUP_START | C5_NOTIFY_AP_START |
-@@ -2087,6 +2204,7 @@ static esp_err_t c5_scan_start_and_wait(const wifi_scan_config_t *config, bool s
+@@ -2087,6 +2315,7 @@ static esp_err_t c5_scan_start_and_wait(const wifi_scan_config_t *config, bool s
              error = ESP_ERR_NOT_FINISHED;
          }
      }
@@ -867,7 +1126,7 @@ index fb0cfa3..dad9ddf 100644
      c5_conn_clear(C5_NOTIFY_SCAN_DONE | C5_NOTIFY_BLE_CENTRAL);
      return error;
  }
-@@ -2164,6 +2282,7 @@ static size_t c5_ask_hidden(const wifi_network_list_t *snapshot, wifi_network_se
+@@ -2164,6 +2393,7 @@ static size_t c5_ask_hidden(const wifi_network_list_t *snapshot, wifi_network_se
          /* The scan failed, or a phone connected for setup and needs the radio. */
          if (error != ESP_OK) break;
      }
@@ -875,7 +1134,7 @@ index fb0cfa3..dad9ddf 100644
      free(records);
      return found;
  }
-@@ -2200,7 +2319,6 @@ static size_t c5_scan(wifi_network_list_t *snapshot, wifi_network_candidate_t *c
+@@ -2200,7 +2430,6 @@ static size_t c5_scan(wifi_network_list_t *snapshot, wifi_network_candidate_t *c
      /* Online, the scan also lists hidden APs (with an empty name), so it
       * shows whether the joined AP sends its network's name. */
      const wifi_scan_config_t with_hidden = {.show_hidden = true};
@@ -883,7 +1142,7 @@ index fb0cfa3..dad9ddf 100644
      esp_err_t error = cache ? c5_scan_start_and_wait(online ? &with_hidden : NULL, stop_for_phone)
                              : ESP_ERR_NO_MEM;
      if (error == ESP_OK) {
-@@ -2508,7 +2626,7 @@ static esp_err_t c5_prov_start(void)
+@@ -2508,7 +2737,7 @@ static esp_err_t c5_prov_start(void)
      if (error != ESP_OK) {
          /* Deinit also stops a service that started. */
          if (network_prov_mgr_deinit() == ESP_OK) s_provisioning_manager_initialized = false;
@@ -892,7 +1151,29 @@ index fb0cfa3..dad9ddf 100644
          jetkvm_board_network_set_wifi_setup(false, NULL);
      }
      return error;
-@@ -3096,7 +3214,6 @@ static uint8_t c5_ap_survey(void)
+@@ -2609,7 +2838,8 @@ static c5_conn_state_t c5_conn_connected(wifi_saved_network_t *current)
+     }
+     if (__atomic_load_n(&s_station_connected, __ATOMIC_ACQUIRE)) {
+         uint32_t bits = c5_conn_wait(C5_NOTIFY_DISCONNECTED | C5_NOTIFY_RESCAN |
+-                                     C5_NOTIFY_SCAN_REQUEST | C5_NOTIFY_COMMANDS,
++                                     C5_NOTIFY_SCAN_REQUEST | C5_NOTIFY_LINK_DEAD |
++                                     C5_NOTIFY_COMMANDS,
+                                      s_conn_hidden_checks > 0U ? C5_OFFLINE_RESCAN_MS : UINT32_MAX);
+         if (bits == 0U) s_conn_hidden_check_due = true;
+         if ((bits & C5_NOTIFY_COMMANDS) != 0U) {
+@@ -2622,7 +2852,10 @@ static c5_conn_state_t c5_conn_connected(wifi_saved_network_t *current)
+             c5_conn_disconnect();
+             return C5_CONN_SCAN;
+         }
+-        if ((bits & C5_NOTIFY_SCAN_REQUEST) != 0U) {
++        if ((bits & C5_NOTIFY_LINK_DEAD) != 0U) {
++            c5_conn_clear(C5_NOTIFY_LINK_DEAD);
++            c5_conn_disconnect(); /* and on as after a lost link */
++        } else if ((bits & C5_NOTIFY_SCAN_REQUEST) != 0U) {
+             c5_conn_clear(C5_NOTIFY_SCAN_REQUEST);
+             wifi_network_list_t snapshot;
+             wifi_network_candidate_t candidates[WIFI_NETWORK_LIST_MAX];
+@@ -3096,7 +3329,6 @@ static uint8_t c5_ap_survey(void)
      wifi_access_point_neighbor_t *neighbors = NULL;
      uint16_t count = 0;
  
@@ -900,7 +1181,7 @@ index fb0cfa3..dad9ddf 100644
      esp_err_t error = c5_scan_start_and_wait(&config, false);
      if (error == ESP_OK) error = esp_wifi_scan_get_ap_num(&count);
      if (error == ESP_OK) {
-@@ -3599,6 +3716,10 @@ static esp_err_t c5_wifi_start_impl(void)
+@@ -3599,6 +3831,10 @@ static esp_err_t c5_wifi_start_impl(void)
          goto cleanup;
      }
  
@@ -911,7 +1192,7 @@ index fb0cfa3..dad9ddf 100644
      /* The task scans, joins the strongest saved network and starts BLE
       * setup when none connects. An empty list goes straight to BLE setup.
       * Its stack is in LP (RTC) RAM, which is slow but stays usable while an
-@@ -3623,7 +3744,7 @@ cleanup:
+@@ -3623,7 +3859,7 @@ cleanup:
          s_provisioning_manager_initialized = false;
      }
      s_provisioning_active = false;
@@ -920,23 +1201,37 @@ index fb0cfa3..dad9ddf 100644
      if (s_wifi_started) {
          (void)esp_wifi_stop();
          s_wifi_started = false;
+diff --git a/components/jetkvm_c5_wifi/tests/run_host_test.sh b/components/jetkvm_c5_wifi/tests/run_host_test.sh
+index fe6199e..6876da8 100755
+--- a/components/jetkvm_c5_wifi/tests/run_host_test.sh
++++ b/components/jetkvm_c5_wifi/tests/run_host_test.sh
+@@ -3,7 +3,7 @@ set -euo pipefail
+ component_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ output="$(mktemp -d)"
+ trap 'rm -rf "$output"' EXIT
+-for test in wifi_network_list wifi_join_failure wifi_access_point; do
++for test in wifi_network_list wifi_join_failure wifi_access_point wifi_link_watch; do
+   cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
+     -I"$component_dir/include" \
+     "$component_dir/$test.c" \
 diff --git a/components/jetkvm_c5_wifi/tests/run_static_test.sh b/components/jetkvm_c5_wifi/tests/run_static_test.sh
-index f9cfb6d..31a3e10 100755
+index f9cfb6d..a5d710c 100755
 --- a/components/jetkvm_c5_wifi/tests/run_static_test.sh
 +++ b/components/jetkvm_c5_wifi/tests/run_static_test.sh
-@@ -13,5 +13,6 @@ python3 "$component_dir/tests/test_conn_task_stack_static.py"
+@@ -13,5 +13,7 @@ python3 "$component_dir/tests/test_conn_task_stack_static.py"
  python3 "$component_dir/tests/test_factory_mac_static.py"
  python3 "$component_dir/tests/test_access_point_mode.py"
  python3 "$component_dir/tests/test_hidden_network_scan.py"
 +python3 "$component_dir/tests/test_bluetooth_turns.py"
  python3 "$component_dir/tests/test_link_details_refresh.py"
++python3 "$component_dir/tests/test_link_watch.py"
  python3 "$component_dir/tests/test_provisioned_network_save.py"
 diff --git a/components/jetkvm_c5_wifi/tests/test_bluetooth_turns.py b/components/jetkvm_c5_wifi/tests/test_bluetooth_turns.py
 new file mode 100644
-index 0000000..8c4b72f
+index 0000000..c05d1f3
 --- /dev/null
 +++ b/components/jetkvm_c5_wifi/tests/test_bluetooth_turns.py
-@@ -0,0 +1,444 @@
+@@ -0,0 +1,463 @@
 +#!/usr/bin/env python3
 +"""Run the production search, join and Bluetooth switch as two tasks on a
 +virtual clock: the power button's Bluetooth and a Wi-Fi search never overlap,
@@ -988,6 +1283,7 @@ index 0000000..8c4b72f
 +#define ESP_ERR_INVALID_STATE 0x103
 +#define ESP_ERR_TIMEOUT 0x107
 +#define ESP_ERR_NOT_FINISHED 0x10c
++#define ESP_ERR_WIFI_NOT_STARTED 0x3002
 +#define ESP_ERR_WIFI_STATE 0x3006
 +#define pdMS_TO_TICKS(ms) ((TickType_t)(ms))
 +#define ESP_LOGI(...) ((void)0)
@@ -1041,6 +1337,8 @@ index 0000000..8c4b72f
 +static uint32_t scan_ms, taken_ms, address_ms, refused_ms; /* 0: never */
 +static uint32_t answer_ms;     /* how long a request takes */
 +static esp_err_t answer;
++static bool stopped;           /* a radio restart failed half-way */
++static esp_err_t c5_station_start(void) { stopped = false; return ESP_OK; }
 +static uint32_t scan_from, connect_from;
 +static int scans, connects;
 +static uint32_t scan_starts[8], connect_starts[8];
@@ -1062,6 +1360,7 @@ index 0000000..8c4b72f
 +    scan_starts[scans++] = now;
 +    if (answer_ms > 0) vTaskDelay(answer_ms);
 +    if (answer != ESP_OK) return answer;
++    if (stopped) return ESP_ERR_WIFI_NOT_STARTED;
 +    searches = scan_running = true;
 +    scan_from = now;
 +    return ESP_OK;
@@ -1071,6 +1370,7 @@ index 0000000..8c4b72f
 +static esp_err_t esp_wifi_connect(void)
 +{
 +    assert(!bluetooth && "a join starts during Bluetooth");
++    assert(!s_station_associated && "a join starts on a connection that is still there");
 +    connect_starts[connects++] = now;
 +    if (answer_ms > 0) vTaskDelay(answer_ms);
 +    if (answer != ESP_OK) return answer;
@@ -1323,6 +1623,18 @@ index 0000000..8c4b72f
 +    assert(now == 2000 && s_bt_owner == BT_WIFI_SETUP);
 +}
 +static void wifi_setup_stays_as_it_was(void) { run(setup_searches, press_during_setup); }
++/* ---- Nothing keeps the KVM off the network for ever ---- */
++static void search_with_a_stopped_station(void) { stopped = true; one_scan(); }
++static void a_stopped_station_is_started(void) { run(search_with_a_stopped_station, nothing); }
++static void join_after_a_lost_address(void)
++{
++    s_station_associated = true; /* and no address any more */
++    taken_ms = 500;
++    address_ms = 900;
++    assert(join() == C5_JOIN_OK);
++}
++static void a_lost_address_does_not_stop_a_join(void) { run(join_after_a_lost_address, nothing); }
++
 +static void a_search_alone_starts_at_once(void)
 +{
 +    run(one_scan, nothing);
@@ -1346,6 +1658,8 @@ index 0000000..8c4b72f
 +        wifi_gives_up();
 +        a_hung_chip_keeps_nobody_waiting();
 +        wifi_setup_stays_as_it_was();
++        a_stopped_station_is_started();
++        a_lost_address_does_not_stop_a_join();
 +    }
 +    puts("Power button and Wi-Fi search take turns: PASS");
 +}
@@ -1395,7 +1709,7 @@ index fa79ac7..c4c9d7f 100644
  assert '"JetKVM_%02X%02X%02X"' in source
  print("C5 factory MAC before esp_wifi_start and the BLE controller init: PASS")
 diff --git a/components/jetkvm_c5_wifi/tests/test_hidden_network_scan.py b/components/jetkvm_c5_wifi/tests/test_hidden_network_scan.py
-index c504728..23ed557 100644
+index c504728..14f6e91 100644
 --- a/components/jetkvm_c5_wifi/tests/test_hidden_network_scan.py
 +++ b/components/jetkvm_c5_wifi/tests/test_hidden_network_scan.py
 @@ -87,6 +87,7 @@ static uint8_t joined_ap;
@@ -1406,8 +1720,16 @@ index c504728..23ed557 100644
      assert(stop_for_phone == stop_for_phone_expected);
      const char *name = config != NULL && config->ssid != NULL ? (const char *)config->ssid : NULL;
      strcat(asked, name != NULL ? name : "*");
+@@ -148,6 +149,7 @@ typedef int wifi_join_failure_t;
+ #define C5_NOTIFY_RESCAN (1U << 2)
+ #define C5_NOTIFY_SCAN_REQUEST (1U << 3)
+ #define C5_NOTIFY_COMMANDS (1U << 7)
++#define C5_NOTIFY_LINK_DEAD (1U << 16)
+ #define pdMS_TO_TICKS(ms) (ms)
+ static uint32_t last_wait_ms;
+ static uint32_t wait_bits;
 diff --git a/components/jetkvm_c5_wifi/tests/test_link_details_refresh.py b/components/jetkvm_c5_wifi/tests/test_link_details_refresh.py
-index b1e6724..df69e99 100644
+index b1e6724..16a5167 100644
 --- a/components/jetkvm_c5_wifi/tests/test_link_details_refresh.py
 +++ b/components/jetkvm_c5_wifi/tests/test_link_details_refresh.py
 @@ -34,6 +34,8 @@ typedef int BaseType_t;
@@ -1419,7 +1741,7 @@ index b1e6724..df69e99 100644
  #define pdPASS 1
  #define pdTRUE 1
  #define tskIDLE_PRIORITY 0
-@@ -53,7 +55,8 @@ static int s_settings_lock;
+@@ -53,10 +55,13 @@ static int s_settings_lock;
  static bool s_scan_active, s_station_connected = true, s_link_details_paused;
  static TaskHandle_t s_status_task;
  static int task_object;
@@ -1429,7 +1751,12 @@ index b1e6724..df69e99 100644
  static TickType_t last_timeout;
  static uint32_t last_clear;
  static int waits_before_stop;
-@@ -65,7 +68,7 @@ static esp_err_t esp_wifi_sta_get_ap_info(wifi_ap_record_t *ap)
++static uint32_t woken = 1;
++static int link_checks;
+ static jmp_buf stop;
+ static void log_off(const char *tag, const char *format, ...) {(void)tag;(void)format;}
+ static esp_err_t esp_wifi_sta_get_ap_info(wifi_ap_record_t *ap)
+@@ -65,7 +70,7 @@ static esp_err_t esp_wifi_sta_get_ap_info(wifi_ap_record_t *ap)
      memset(ap, 0, sizeof(*ap));
      ap->primary = 36;
      ap->rssi = -50;
@@ -1438,7 +1765,18 @@ index b1e6724..df69e99 100644
  }
  static esp_err_t esp_wifi_get_max_tx_power(int8_t *power) {*power = 0;return ESP_OK;}
  static const char *esp_err_to_name(esp_err_t e) {(void)e;return "ok";}
-@@ -97,6 +100,7 @@ static BaseType_t xTaskCreatePinnedToCoreWithCaps(void (*code)(void *), const ch
+@@ -84,8 +89,9 @@ static uint32_t ulTaskNotifyTake(BaseType_t clear, TickType_t timeout)
+     last_clear = (uint32_t)clear;
+     last_timeout = timeout;
+     if (++waits == waits_before_stop) longjmp(stop, 1);
+-    return 1;
++    return woken;
+ }
++static void c5_watch_connection(void) {++link_checks;}
+ static BaseType_t xTaskCreatePinnedToCoreWithCaps(void (*code)(void *), const char *name,
+                                                   uint32_t stack, void *argument,
+                                                   uint32_t priority, TaskHandle_t *handle,
+@@ -97,6 +103,7 @@ static BaseType_t xTaskCreatePinnedToCoreWithCaps(void (*code)(void *), const ch
      *handle = &task_object;
      return pdPASS;
  }
@@ -1446,10 +1784,17 @@ index b1e6724..df69e99 100644
  static void c5_refresh_link_details_soon(void);
  '''
  
-@@ -129,14 +133,30 @@ int main(void)
+@@ -129,14 +136,37 @@ int main(void)
      assert(waits == 3 && reads == 3);
      assert(last_clear == pdTRUE);
      assert(last_timeout == pdMS_TO_TICKS(10000U));
++
++    /* The gateway is asked every 10 seconds, not each time somebody wakes the task. */
++    assert(link_checks == 0);
++    woken = 0;
++    waits = 0;
++    if (setjmp(stop) == 0) c5_status_task(NULL);
++    assert(waits == 3 && link_checks == 2);
 +
 +    /* Only a radio chip that says nothing at all, four times in a row, makes the KVM restart. */
 +    answer = ESP_ERR_WIFI_NOT_CONNECT;
@@ -1477,6 +1822,510 @@ index b1e6724..df69e99 100644
             + function('static void c5_refresh_link_details(void)')
             + function('static void c5_status_task(void *argument)')
             + function('static void c5_start_or_wake_status_task(void)')
+diff --git a/components/jetkvm_c5_wifi/tests/test_link_watch.py b/components/jetkvm_c5_wifi/tests/test_link_watch.py
+new file mode 100644
+index 0000000..99a182b
+--- /dev/null
++++ b/components/jetkvm_c5_wifi/tests/test_link_watch.py
+@@ -0,0 +1,365 @@
++#!/usr/bin/env python3
++"""Run the production watch over the connection and the connection task's
++answer to it on a virtual clock: a connection that is dead although the radio
++believes in it is joined again, and nothing else is."""
++from pathlib import Path
++import re
++import subprocess
++import tempfile
++
++component = Path(__file__).resolve().parents[1]
++source = (component / 'jetkvm_c5_wifi.c').read_text()
++
++
++def function(signature):
++    start = source.index(signature + '\n{')
++    end = source.index('{', start) + 1
++    depth = 1
++    while depth:
++        depth += (source[end] == '{') - (source[end] == '}')
++        end += 1
++    return source[start:end] + '\n'
++
++
++def define(name):
++    return re.search(rf'^#define {name}\b.*\n', source, re.M).group(0)
++
++
++# Each join gets a number, and it forgets a report about the one before it.
++handler = source[source.index('if (event_id == WIFI_EVENT_STA_CONNECTED) {'):]
++assert '__atomic_add_fetch(&s_station_joins, 1U' in handler[:handler.index('} else if')]
++join = function('static c5_join_result_t c5_join(const wifi_saved_network_t *network, uint8_t channel,\n'
++                '                                uint8_t other_band_channel, wifi_join_failure_t *failure)')
++assert join.index('C5_NOTIFY_LINK_DEAD') < join.index('esp_wifi_connect()')
++
++stub = r'''
++#include <assert.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include "wifi_join_failure.h"
++#include "wifi_link_watch.h"
++#include "wifi_network_list.h"
++typedef int esp_err_t;
++typedef uint32_t TickType_t;
++#define ESP_OK 0
++#define ESP_LOGW(...) ((void)0)
++#define pdMS_TO_TICKS(ms) ((TickType_t)(ms))
++#define xSemaphoreTake(...) ((void)0)
++typedef enum { C5_CONN_SCAN, C5_CONN_CONNECTED, C5_CONN_OFFLINE } c5_conn_state_t;
++typedef enum { C5_JOIN_OK, C5_JOIN_AUTH, C5_JOIN_NOT_FOUND, C5_JOIN_FAILED } c5_join_result_t;
++static bool s_station_connected, s_station_associated, s_scan_active, s_link_details_paused;
++static bool s_provisioning_active, s_ap_wanted, s_conn_hidden_check_due, s_conn_hidden_missed;
++static uint8_t s_conn_hidden_checks;
++static uint32_t s_station_joins;
++static bool button;
++static bool c5_button_has_bluetooth(void) { return button; }
++
++/* lwIP */
++typedef uint8_t u8_t;
++typedef uint16_t u16_t;
++typedef struct { uint32_t addr; } ip4_addr_t;
++typedef ip4_addr_t ip_addr_t;
++typedef struct { ip4_addr_t ip, gw; } esp_netif_ip_info_t;
++struct netif { int unused; };
++struct pbuf { void *payload; u16_t length; };
++struct icmp_echo_hdr { uint8_t type, code; uint16_t chksum, id, seqno; };
++struct raw_pcb { int unused; };
++typedef u8_t (*raw_recv_fn)(void *, struct raw_pcb *, struct pbuf *, const ip_addr_t *);
++enum { ICMP_ER = 0, ICMP_ECHO = 8, IP_PROTO_ICMP = 1, PBUF_IP, PBUF_RAM, IP_HEADER = 20 };
++#define ICMPH_TYPE(h) ((h)->type)
++#define ICMPH_TYPE_SET(h, t) ((h)->type = (t))
++#define ip_2_ip4(a) (a)
++#define ip_addr_copy_from_ip4(d, s) ((d) = (s))
++#define ip_current_header_tot_len() ((u16_t)IP_HEADER)
++static int core_locks;
++#define LOCK_TCPIP_CORE() assert(core_locks++ == 0)
++#define UNLOCK_TCPIP_CORE() assert(--core_locks == 0)
++static struct netif station;
++static int s_station;
++static esp_netif_ip_info_t address;
++static struct netif *esp_netif_get_netif_impl(int netif) { (void)netif; return &station; }
++static esp_err_t esp_netif_get_ip_info(int netif, esp_netif_ip_info_t *ip) { (void)netif; *ip = address; return ESP_OK; }
++static raw_recv_fn receive;
++static struct raw_pcb pcb;
++static int pcbs, buffers, asked;
++static bool no_memory;
++static struct raw_pcb *raw_new(int protocol)
++{
++    assert(core_locks == 1 && protocol == IP_PROTO_ICMP);
++    if (no_memory) return NULL;
++    ++pcbs;
++    return &pcb;
++}
++static void raw_recv(struct raw_pcb *one, raw_recv_fn call, void *arg) { (void)one; (void)arg; receive = call; }
++static struct pbuf *pbuf_alloc(int layer, u16_t length, int type)
++{
++    (void)layer; (void)type;
++    if (no_memory) return NULL;
++    struct pbuf *p = malloc(sizeof(*p) + length);
++    *p = (struct pbuf){ .payload = p + 1, .length = length };
++    memset(p->payload, 0xa5, length);
++    ++buffers;
++    return p;
++}
++static void pbuf_free(struct pbuf *p) { --buffers; free(p); }
++static u16_t pbuf_copy_partial(const struct pbuf *p, void *to, u16_t length, u16_t offset)
++{
++    if (offset >= p->length) return 0;
++    if (length > p->length - offset) length = p->length - offset;
++    memcpy(to, (const uint8_t *)p->payload + offset, length);
++    return length;
++}
++static uint16_t inet_chksum(const void *data, u16_t length)
++{
++    uint32_t sum = 0;
++    for (u16_t i = 0; i < length; i += 2) { uint16_t word; memcpy(&word, (const uint8_t *)data + i, 2); sum += word; }
++    while (sum >> 16) sum = (sum & 0xffffU) + (sum >> 16);
++    return (uint16_t)~sum;
++}
++/* The router: what arrives at the KVM. */
++static enum { ANSWERS, SILENT, STRANGER, REQUESTS, OTHER_ID, SHORT } router;
++static bool late; /* the answer comes with the next question */
++static struct icmp_echo_hdr kept;
++static void arrives(struct icmp_echo_hdr echo, uint32_t from)
++{
++    struct { uint8_t header[IP_HEADER]; struct icmp_echo_hdr echo; } packet = { .echo = echo };
++    struct pbuf p = { &packet, router == SHORT ? IP_HEADER + 4 : sizeof(packet) };
++    const ip_addr_t source = { from };
++    /* 0: lwIP goes on with the packet and frees it. */
++    assert(receive(NULL, &pcb, &p, &source) == 0);
++}
++static int raw_sendto_if_src(struct raw_pcb *one, struct pbuf *p, const ip_addr_t *to, struct netif *netif, const ip_addr_t *from)
++{
++    assert(core_locks == 1 && one == &pcb && netif == &station);
++    assert(to->addr == address.gw.addr && from->addr == address.ip.addr);
++    struct icmp_echo_hdr echo;
++    assert(p->length == sizeof(echo));
++    memcpy(&echo, p->payload, sizeof(echo));
++    assert(echo.type == ICMP_ECHO && echo.code == 0 && inet_chksum(&echo, sizeof(echo)) == 0);
++    ++asked;
++    if (router == SILENT) return 0;
++    if (router != REQUESTS) echo.type = ICMP_ER;
++    if (router == OTHER_ID) ++echo.id;
++    if (!late) arrives(echo, router == STRANGER ? to->addr + 1 : to->addr);
++    else if (asked > 1) arrives(kept, to->addr);
++    kept = echo;
++    return 0;
++}
++
++/* The connection task. */
++static uint32_t pending, now;
++static void c5_conn_notify(uint32_t bits) { pending |= bits; }
++static void c5_conn_clear(uint32_t bits) { pending &= ~bits; }
++static bool disconnect_event;
++static int disconnects, joins, failed_joins;
++static uint32_t c5_conn_wait(uint32_t wake, uint32_t timeout_ms)
++{
++    if ((pending & wake) == 0U && timeout_ms != UINT32_MAX) now += timeout_ms;
++    return pending & wake;
++}
++static esp_err_t esp_wifi_disconnect(void)
++{
++    ++disconnects;
++    if (disconnect_event) {
++        s_station_connected = s_station_associated = false;
++        pending |= C5_NOTIFY_DISCONNECTED;
++    }
++    return ESP_OK;
++}
++static c5_join_result_t c5_join(const wifi_saved_network_t *network, uint8_t channel,
++                                uint8_t other_band_channel, wifi_join_failure_t *failure)
++{
++    (void)channel; (void)other_band_channel; (void)failure;
++    assert(strcmp((const char *)network->ssid, "Home") == 0);
++    assert(!s_station_connected && !s_station_associated);
++    ++joins;
++    if (failed_joins-- > 0) return C5_JOIN_FAILED;
++    pending &= ~C5_NOTIFY_LINK_DEAD;
++    s_station_connected = s_station_associated = true;
++    ++s_station_joins;
++    return C5_JOIN_OK;
++}
++static size_t c5_scan(wifi_network_list_t *snapshot, wifi_network_candidate_t *candidates,
++                      const wifi_saved_network_t *target, bool *target_seen, bool stop_for_phone)
++{
++    (void)snapshot; (void)candidates; (void)target; (void)target_seen; (void)stop_for_phone;
++    assert(!"no search");
++    return 0;
++}
++static void vTaskDelay(TickType_t ms) { now += ms; }
++'''
++
++test = r'''
++static wifi_saved_network_t home = { .ssid = "Home", .ssid_len = 4 };
++
++static void begin(void)
++{
++    ++s_station_joins;
++    s_station_connected = s_station_associated = true;
++    s_scan_active = s_link_details_paused = s_provisioning_active = s_ap_wanted = button = false;
++    address = (esp_netif_ip_info_t){ .ip = { 0x0204a8c0 }, .gw = { 0x0104a8c0 } };
++    router = ANSWERS;
++    late = no_memory = false;
++    disconnect_event = true;
++    pending = 0;
++    asked = disconnects = joins = failed_joins = 0;
++}
++/* Every 10 seconds; the seconds until the watch reports a dead connection, 0 for never. */
++static int seconds(int most)
++{
++    for (int i = 10; i <= most; i += 10) {
++        c5_watch_connection();
++        assert(core_locks == 0 && buffers == 0 && pcbs <= 1);
++        if (pending != 0U) {
++            assert(pending == C5_NOTIFY_LINK_DEAD);
++            return i;
++        }
++    }
++    return 0;
++}
++enum { HOUR = 3600 };
++static void between(int value, int least, int most)
++{
++    if (value < least || value > most) fprintf(stderr, "%d is not between %d and %d\n", value, least, most);
++    assert(value >= least && value <= most);
++}
++
++static void a_dead_connection_is_joined_again(void)
++{
++    begin();
++    assert(seconds(HOUR) == 0 && asked == HOUR / 10);
++    router = SILENT;
++    /* The answer to the last question still counts. */
++    between(seconds(HOUR), 180, 200);
++    now = 0;
++    assert(c5_conn_connected(&home) == C5_CONN_CONNECTED);
++    assert(disconnects == 1 && joins == 1 && now <= 5000 && s_station_connected);
++    /* Joined, and the gateway stays silent: no second time. */
++    assert(seconds(10 * HOUR) == 0);
++    /* It answers again and fails again. */
++    router = ANSWERS;
++    assert(seconds(20) == 0);
++    router = SILENT;
++    between(seconds(HOUR), 180, 200);
++}
++static void a_radio_that_reports_no_disconnect(void)
++{
++    begin();
++    assert(seconds(60) == 0);
++    router = SILENT;
++    assert(seconds(HOUR) != 0);
++    disconnect_event = false;
++    assert(c5_conn_connected(&home) == C5_CONN_CONNECTED && joins == 1);
++}
++static void a_join_that_fails_leads_to_a_search(void)
++{
++    begin();
++    assert(seconds(60) == 0);
++    router = SILENT;
++    assert(seconds(HOUR) != 0);
++    failed_joins = 3;
++    assert(c5_conn_connected(&home) == C5_CONN_SCAN && joins == 3 && disconnects == 1);
++}
++static void only_an_answer_of_the_gateway_counts(void)
++{
++    static const int OTHERS[] = { SILENT, STRANGER, REQUESTS, OTHER_ID, SHORT };
++    for (size_t i = 0; i < sizeof(OTHERS) / sizeof(OTHERS[0]); ++i) {
++        begin();
++        router = OTHERS[i];
++        assert(seconds(10 * HOUR) == 0); /* it never answered */
++        router = ANSWERS;
++        assert(seconds(30) == 0);
++        router = OTHERS[i];
++        between(seconds(HOUR), 180, 200);
++    }
++}
++static void a_late_answer_counts(void)
++{
++    begin();
++    late = true;
++    assert(seconds(HOUR) == 0);
++    router = SILENT;
++    between(seconds(HOUR), 180, 210);
++}
++static void nothing_happens_while_the_radio_is_needed(void)
++{
++    bool *const USERS[] = { &button, &s_scan_active, &s_provisioning_active, &s_ap_wanted, &s_link_details_paused };
++    for (size_t i = 0; i < sizeof(USERS) / sizeof(USERS[0]); ++i) {
++        begin();
++        assert(seconds(60) == 0);
++        router = SILENT;
++        assert(seconds(170) == 0);
++        const int before = asked;
++        *USERS[i] = true;
++        assert(seconds(HOUR) == 0 && asked == before);
++        *USERS[i] = false;
++        assert(seconds(HOUR) != 0);
++    }
++    begin();
++    assert(seconds(60) == 0);
++    s_station_associated = s_station_connected = false;
++    router = SILENT;
++    asked = 0;
++    assert(seconds(HOUR) == 0 && asked == 0);
++}
++static void a_lost_address_is_joined_again(void)
++{
++    begin();
++    router = SILENT; /* it never answered */
++    assert(seconds(HOUR) == 0);
++    address = (esp_netif_ip_info_t){0};
++    s_station_connected = false; /* IP_EVENT_STA_LOST_IP */
++    asked = 0;
++    assert(seconds(HOUR) == 180 && asked == 0);
++    s_station_connected = true; /* c5_conn_connected waited before the event */
++    assert(c5_conn_connected(&home) == C5_CONN_CONNECTED && joins == 1);
++    /* A network without a gateway is no lost address. */
++    begin();
++    address.gw.addr = 0;
++    assert(seconds(10 * HOUR) == 0 && asked == 0);
++}
++static void without_memory(void)
++{
++    begin();
++    no_memory = true;
++    assert(seconds(HOUR) == 0 && asked == 0);
++}
++
++int main(void)
++{
++    without_memory();
++    a_dead_connection_is_joined_again();
++    a_radio_that_reports_no_disconnect();
++    a_join_that_fails_leads_to_a_search();
++    only_an_answer_of_the_gateway_counts();
++    a_late_answer_counts();
++    nothing_happens_while_the_radio_is_needed();
++    a_lost_address_is_joined_again();
++    puts("Dead Wi-Fi connection: PASS");
++}
++'''
++notify = ''.join(re.findall(r'^#define C5_NOTIFY_\w+ \(1U << \d+\)\n', source, re.M))
++notify += re.search(r'^#define C5_NOTIFY_COMMANDS \\\n.*\n', source, re.M).group(0)
++variables = ''.join(re.search(rf'^static [^\n]*\b{name};\n', source, re.M).group(0)
++                    for name in ('s_echo_gateway', 's_echo_answered'))
++code = notify + stub.replace('/* The connection task. */', '/* The connection task. */\n', 1) + ''.join(
++    define(name) for name in ('C5_ECHO_ID', 'C5_OFFLINE_RESCAN_MS')) + variables + ''.join(
++    function(signature) for signature in (
++        'static u8_t c5_echo_received(void *arg, struct raw_pcb *pcb, struct pbuf *packet,\n'
++        '                             const ip_addr_t *from)',
++        'static void c5_ask_gateway(const esp_netif_ip_info_t *ip)',
++        'static void c5_watch_connection(void)',
++        'static void c5_conn_disconnect(void)',
++        'static c5_conn_state_t c5_conn_connected(wifi_saved_network_t *current)',
++    )) + test
++with tempfile.TemporaryDirectory() as directory:
++    path = Path(directory)
++    (path / 'test.c').write_text(code)
++    subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
++                    f'-I{component}/include', str(path / 'test.c'), str(component / 'wifi_link_watch.c'),
++                    '-o', str(path / 'test')], check=True)
++    subprocess.run([str(path / 'test')], check=True, timeout=60)
+diff --git a/components/jetkvm_c5_wifi/tests/test_wifi_link_watch.c b/components/jetkvm_c5_wifi/tests/test_wifi_link_watch.c
+new file mode 100644
+index 0000000..f276c7a
+--- /dev/null
++++ b/components/jetkvm_c5_wifi/tests/test_wifi_link_watch.c
+@@ -0,0 +1,102 @@
++#include <assert.h>
++#include <stdio.h>
++
++#include "wifi_link_watch.h"
++
++enum { ROUTER = 0x0104a8c0, OTHER = 0x0105a8c0 };
++static wifi_link_watch_t watch;
++
++/* The number of the call that found the connection dead, 0 for none. */
++static unsigned silent_calls(unsigned calls, uint32_t join, bool address, uint32_t gateway)
++{
++    for (unsigned i = 1; i <= calls; ++i) {
++        if (wifi_link_watch_dead(&watch, join, address, gateway, false)) return i;
++    }
++    return 0;
++}
++
++static void begin(uint32_t join)
++{
++    watch = (wifi_link_watch_t){0};
++    assert(silent_calls(1, join, true, ROUTER) == 0);
++}
++
++static void answer(uint32_t join)
++{
++    assert(!wifi_link_watch_dead(&watch, join, true, ROUTER, true));
++}
++
++static void test_three_minutes_of_silence_after_an_answer(void)
++{
++    begin(1);
++    answer(1);
++    assert(silent_calls(100, 1, true, ROUTER) == WIFI_LINK_SILENT_MAX);
++    assert(WIFI_LINK_SILENT_MAX * 10U == 180U);
++    /* The next time needs an answer first, so it cannot loop. */
++    assert(silent_calls(10000, 1, true, ROUTER) == 0);
++    answer(1);
++    assert(silent_calls(100, 1, true, ROUTER) == WIFI_LINK_SILENT_MAX);
++}
++
++static void test_a_gateway_that_never_answers_is_left_alone(void)
++{
++    begin(1);
++    assert(silent_calls(100000, 1, true, ROUTER) == 0);
++    /* A network without a gateway. */
++    assert(silent_calls(100000, 1, true, 0) == 0);
++}
++
++static void test_one_answer_among_many_lost_ones_is_enough(void)
++{
++    begin(1);
++    answer(1);
++    for (int i = 0; i < 100; ++i) {
++        assert(silent_calls(WIFI_LINK_SILENT_MAX - 1U, 1, true, ROUTER) == 0);
++        answer(1);
++    }
++}
++
++static void test_another_join_or_gateway_has_to_answer_first(void)
++{
++    begin(1);
++    answer(1);
++    assert(silent_calls(10, 1, true, ROUTER) == 0);
++    assert(silent_calls(1000, 2, true, ROUTER) == 0);
++    /* An answer that came before the join proves nothing about it. */
++    begin(1);
++    answer(1);
++    assert(!wifi_link_watch_dead(&watch, 2, true, ROUTER, true));
++    assert(silent_calls(1000, 2, true, ROUTER) == 0);
++    /* The address settings have changed. */
++    begin(1);
++    answer(1);
++    assert(!wifi_link_watch_dead(&watch, 1, true, OTHER, true));
++    assert(silent_calls(1000, 1, true, OTHER) == 0);
++}
++
++static void test_a_lost_address_needs_no_proof(void)
++{
++    begin(1);
++    assert(silent_calls(1000, 1, true, ROUTER) == 0);
++    assert(silent_calls(100, 1, false, 0) == WIFI_LINK_SILENT_MAX);
++    assert(silent_calls(100, 1, false, 0) == WIFI_LINK_SILENT_MAX);
++    /* The lease ends in the middle of the silence, which goes on. */
++    begin(1);
++    answer(1);
++    assert(silent_calls(10, 1, true, ROUTER) == 0);
++    assert(silent_calls(100, 1, false, 0) == WIFI_LINK_SILENT_MAX - 10U);
++    /* The address comes back in time. */
++    begin(1);
++    assert(silent_calls(WIFI_LINK_SILENT_MAX - 1U, 1, false, 0) == 0);
++    assert(silent_calls(1000, 1, true, ROUTER) == 0);
++}
++
++int main(void)
++{
++    test_three_minutes_of_silence_after_an_answer();
++    test_a_gateway_that_never_answers_is_left_alone();
++    test_one_answer_among_many_lost_ones_is_enough();
++    test_another_join_or_gateway_has_to_answer_first();
++    test_a_lost_address_needs_no_proof();
++    puts("Wi-Fi link watch: PASS");
++}
+diff --git a/components/jetkvm_c5_wifi/wifi_link_watch.c b/components/jetkvm_c5_wifi/wifi_link_watch.c
+new file mode 100644
+index 0000000..a501331
+--- /dev/null
++++ b/components/jetkvm_c5_wifi/wifi_link_watch.c
+@@ -0,0 +1,19 @@
++#include "wifi_link_watch.h"
++
++bool wifi_link_watch_dead(wifi_link_watch_t *watch, uint32_t join, bool address,
++                          uint32_t gateway, bool answered)
++{
++    if (join != watch->join || (address && gateway != watch->gateway)) {
++        *watch = (wifi_link_watch_t){.join = join, .gateway = gateway};
++        answered = false; /* that was the one before */
++    }
++    if (answered) watch->proven = true;
++    if (answered || (address && !watch->proven)) {
++        watch->silent = 0;
++        return false;
++    }
++    if (++watch->silent < WIFI_LINK_SILENT_MAX) return false;
++    watch->silent = 0;
++    watch->proven = false;
++    return true;
++}
 diff --git a/components/jetkvm_factory_reset/tests/test_boot_recovery.py b/components/jetkvm_factory_reset/tests/test_boot_recovery.py
 index 68ec4f5..08194a4 100644
 --- a/components/jetkvm_factory_reset/tests/test_boot_recovery.py
@@ -1637,7 +2486,7 @@ index e63d083..cbf6448 100644
      JETKVM_HTTP_SERVER_TASK_PRIORITY=${JETKVM_HTTP_SERVER_TASK_PRIORITY}
  )
 diff --git a/components/webrtc_transport/api_mcp.c b/components/webrtc_transport/api_mcp.c
-index cde8f16..5481320 100644
+index cde8f16..a5a7b3f 100644
 --- a/components/webrtc_transport/api_mcp.c
 +++ b/components/webrtc_transport/api_mcp.c
 @@ -17,7 +17,9 @@
@@ -1650,27 +2499,31 @@ index cde8f16..5481320 100644
  #include "webrtc_api_screen.h"
  
  #define MCP_SETTLE_DELAY_MS 120U
-@@ -30,6 +32,8 @@
+@@ -30,6 +32,11 @@
  #define MCP_MAX_TYPE_TEXT 2000U
  #define MCP_DRAG_STEPS 12
  #define MCP_RELEASE_ATTEMPTS 10
 +#define MCP_PRESS_WAIT_US 10000000LL
 +#define MCP_PRESS_POLL_MS 250U
++#define MCP_WAIT_MAX_S 30
++/* The picture and the USB connection are looked at once a second. */
++#define MCP_WAIT_LOOK_TURNS 4U
  /* A multiple of 3, so every chunk but the last has no padding. */
  #define MCP_BASE64_INPUT_BYTES 3072U
  
-@@ -45,7 +49,9 @@ static const char MCP_INSTRUCTIONS[] =
+@@ -45,7 +52,10 @@ static const char MCP_INSTRUCTIONS[] =
      "controls of the focused window, one per line with x,y and "
      "widthxheight in screenshot pixels. * marks the focused window, and "
      "indentation shows nesting. For exact text, use copy_text, paste_text "
 -    "and terminal; they need OS Services on the connected computer.";
 +    "and terminal; they need OS Services on the connected computer. When the "
 +    "computer hangs, is off or sends no picture, call power_status: it says "
-+    "whether this server can force the computer off and switch it on.";
++    "whether this server can force the computer off and switch it on. With "
++    "wait=30 it waits for the computer, which can take minutes to start.";
  
  static const char *const MCP_PROTOCOL_VERSIONS[] = {
      "2025-06-18", "2025-03-26", "2024-11-05",
-@@ -53,7 +59,7 @@ static const char *const MCP_PROTOCOL_VERSIONS[] = {
+@@ -53,7 +63,7 @@ static const char *const MCP_PROTOCOL_VERSIONS[] = {
  
  typedef struct {
      bool is_error;
@@ -1679,7 +2532,7 @@ index cde8f16..5481320 100644
      /* A text too long for `text`; it replaces it. It is long_text_heap, or
       * a string of long_text_json. */
      const char *long_text;
-@@ -904,21 +910,139 @@ static bool tool_paste_text(tool_run_t *run)
+@@ -904,21 +914,173 @@ static bool tool_paste_text(tool_run_t *run)
          (unsigned)utf8_characters(text), keys);
  }
  
@@ -1732,19 +2585,26 @@ index cde8f16..5481320 100644
 +    return ready;
 +}
 +
++static void power_usb(tool_run_t *run, char usb[POWER_USB_MAX])
++{
++    cJSON *state = NULL;
++    char error[160];
++    const bool known = call_method(run, "getUSBState", NULL, false, &state,
++                                   error, sizeof(error)) &&
++        cJSON_IsString(state);
++    snprintf(usb, POWER_USB_MAX, "%s", known ? state->valuestring : "unknown");
++    cJSON_Delete(state);
++}
++
 +static void power_answer(tool_run_t *run, power_text_kind_t kind,
 +                         const char *why,
 +                         const jetkvm_power_button_state_t *button,
 +                         bool picture)
 +{
-+    cJSON *usb = NULL;
-+    char error[160];
-+    const bool known = call_method(run, "getUSBState", NULL, false, &usb,
-+                                   error, sizeof(error)) &&
-+        cJSON_IsString(usb);
++    char usb[POWER_USB_MAX];
++    power_usb(run, usb);
 +    power_text(run->result->text, sizeof(run->result->text), kind, why, button,
-+               picture, known ? usb->valuestring : "unknown");
-+    cJSON_Delete(usb);
++               picture, usb);
 +}
 +
 +static bool power_refused(tool_run_t *run, const char *why)
@@ -1756,26 +2616,53 @@ index cde8f16..5481320 100644
 +    return false;
 +}
 +
++/* An agent has no clock and no way to wait, so the KVM waits for it. Calls
++ * that type take up to a minute as well. */
 +static bool tool_power_status(tool_run_t *run)
 +{
-+    const int64_t deadline = esp_timer_get_time() + MCP_PRESS_WAIT_US;
-+    /* This wakes the capture for 30 seconds. It can take 8 seconds, which a
-+     * press that runs needs as well. */
++    const cJSON *wait = cJSON_GetObjectItemCaseSensitive(run->args, "wait");
++    if (wait && (!cJSON_IsNumber(wait) || !(wait->valuedouble >= 0) ||
++                 !(wait->valuedouble <= MCP_WAIT_MAX_S) ||
++                 wait->valuedouble != (double)(int)wait->valuedouble)) {
++        return fail(run, "wait must be a whole number of seconds from 0 to "
++                         "%d.", MCP_WAIT_MAX_S);
++    }
++    const int64_t start = esp_timer_get_time();
++    /* This keeps the capture awake for 30 seconds after it, so a wait of 30
++     * seconds from here never takes its sleep for a change. It can take 8
++     * seconds, which count as well. */
 +    const jetkvm_video_screenshot_request_t probe = { .sizes_only = true };
 +    jetkvm_video_screenshot_t sizes = { 0 };
 +    const jetkvm_video_screenshot_result_t probed =
 +        jetkvm_video_screenshot(&probe, &sizes);
++    bool seen = power_picture(run);
 +    bool picture = probed == JETKVM_VIDEO_SCREENSHOT_OK ||
-+        (probed != JETKVM_VIDEO_SCREENSHOT_NO_SIGNAL && power_picture(run));
++        (probed != JETKVM_VIDEO_SCREENSHOT_NO_SIGNAL && seen);
++    char usb[POWER_USB_MAX];
++    power_usb(run, usb);
 +    jetkvm_power_button_state_t button;
 +    power_button_state(&button);
-+    if (strcmp(button.phase, "pressing") == 0) {
-+        do {
-+            api_delay_ms(MCP_PRESS_POLL_MS);
-+            power_button_state(&button);
-+        } while (strcmp(button.phase, "pressing") == 0 &&
-+                 esp_timer_get_time() < deadline);
-+        picture = power_picture(run);
++    const int64_t wait_us = wait ? (int64_t)wait->valuedouble * 1000000LL :
++        strcmp(button.phase, "pressing") == 0 ? MCP_PRESS_WAIT_US : 0;
++    bool over = wait_us == 0;
++    for (unsigned turn = 1; !over; ++turn) {
++        api_delay_ms(MCP_PRESS_POLL_MS);
++        const bool busy = strcmp(button.phase, "idle") != 0;
++        power_button_state(&button);
++        over = (busy && strcmp(button.phase, "idle") == 0) ||
++            esp_timer_get_time() - start >= wait_us;
++        if (!over && (!wait || turn % MCP_WAIT_LOOK_TURNS != 0)) {
++            continue;
++        }
++        const bool ready = power_picture(run);
++        if (ready != seen) {
++            seen = ready;
++            over = over || ready != picture;
++            picture = ready;
++        }
++        char usb_now[POWER_USB_MAX];
++        power_usb(run, usb_now);
++        over = over || strcmp(usb_now, usb) != 0;
 +    }
 +    power_answer(run, POWER_TEXT_STATUS, NULL, &button, picture);
 +    return true;
@@ -1830,7 +2717,7 @@ index cde8f16..5481320 100644
  }
  
  static bool tool_mount_image(tool_run_t *run)
-@@ -1126,7 +1250,7 @@ typedef struct {
+@@ -1126,7 +1288,7 @@ typedef struct {
  
  static const char *const BUTTONS[] = { "left", "right", "middle", NULL };
  static const char *const DIRECTIONS[] = { "up", "down", "left", "right", NULL };
@@ -1839,7 +2726,7 @@ index cde8f16..5481320 100644
  static const char *const MEDIA_MODES[] = { "cdrom", "disk", NULL };
  
  static const tool_t TOOLS[] = {
-@@ -1244,13 +1368,38 @@ static const tool_t TOOLS[] = {
+@@ -1244,13 +1406,45 @@ static const tool_t TOOLS[] = {
                false },
          },
      },
@@ -1850,11 +2737,18 @@ index cde8f16..5481320 100644
 +            "it before each press and until the press is over. The first line "
 +            "has presses, the number of presses so far; state, what the "
 +            "button does now; last, how the last press ended; picture, "
-+            "whether the computer sends one; and usb, its USB connection. "
++            "whether the computer sends one; usb, its USB connection; and "
++            "ago, the seconds since the last press ended. "
 +            "The text after it says what that means and what to do next. "
-+            "While a press runs, the call waits up to 10 seconds for its end. "
-+            "A missing picture or USB connection does not prove that the "
++            "Use wait instead of many calls in a row. A missing picture or USB connection does not prove that the "
 +            "computer is off.",
++        .properties = {
++            { "wait", "integer",
++              "0 to 30 seconds: answer when a press ends or when the picture "
++              "or the USB connection changes, at the latest after this time. "
++              "Default: at once, or up to 10 seconds while a press runs.",
++              NULL, false },
++        },
 +    },
      {
          .name = "power", .role = JETKVM_API_ROLE_CONTROL, .run = tool_power,
@@ -1864,8 +2758,8 @@ index cde8f16..5481320 100644
 +            "wake it from sleep. Call power_status first and pass on its "
 +            "number of presses: the KVM presses only while that is still the "
 +            "number, so the same call sent twice presses once. press and "
-+            "force_off return when the press has started; power_status tells "
-+            "how it ended. wake returns a new screenshot.",
++            "force_off return when the press has started; power_status with "
++            "wait=30 tells how it ended. wake returns a new screenshot.",
          .properties = {
 -            { "action", "string", "wake: wake from sleep through USB.",
 +            { "action", "string",
@@ -1883,10 +2777,10 @@ index cde8f16..5481320 100644
      {
 diff --git a/components/webrtc_transport/power_text.c b/components/webrtc_transport/power_text.c
 new file mode 100644
-index 0000000..c225e17
+index 0000000..df79f4e
 --- /dev/null
 +++ b/components/webrtc_transport/power_text.c
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,161 @@
 +#include "power_text.h"
 +
 +#include <stdint.h>
@@ -1905,21 +2799,23 @@ index 0000000..c225e17
 +      "forgets a result after ten minutes. To press, call power with "
 +      "presses=%u." },
 +    { "pressed",
-+      "The button device confirmed the last press. Now look what the "
-+      "computer does, with power_status and a screenshot. It can take minutes "
-+      "to start, and one more press meanwhile can switch it off. After "
-+      "force_off it needs a press to start again: call power with press and "
++      "The button device confirmed the press. The computer can take some minutes to "
++      "start, and one more press meanwhile can switch it off. "
++      "usb=configured after not-attached shows that it is on again, also "
++      "without a picture. If nothing at all has changed about 3 minutes after "
++      "a short press, a computer that hangs needs force_off. After force_off "
++      "it needs a press to start again. For both, call power with "
 +      "presses=%u." },
 +    { "not-pressed",
 +      "The last press did not happen. Most likely the KVM did not get "
 +      "through to the button device. It is safe to press again: call power "
-+      "with presses=%u. If that keeps failing, a person has to check the "
-+      "power of the relay board or the battery of the SwitchBot Bot." },
++      "with presses=%u. If that keeps failing, ask a person to press in "
++      "the power panel on the KVM's web page, and to check the power of the "
++      "relay board or the battery of the SwitchBot Bot." },
 +    { "unclear",
-+      "The last press may or may not have happened. Look first, because a "
-+      "second press could undo it: call power_status for a minute or two and "
-+      "take a screenshot. Only if the computer did not react, call power "
-+      "with presses=%u." },
++      "The press may or may not have happened. Look first, also with a "
++      "screenshot, because a second press could undo it. Only if the computer "
++      "did not react, call power with presses=%u." },
 +    { "refused",
 +      "The last press did not happen: the relay board no longer accepts this "
 +      "KVM. Do not call power again before a person has paired it on the "
@@ -1977,21 +2873,27 @@ index 0000000..c225e17
 +        strcmp(result->last, "pressed") == 0 ||
 +        strcmp(result->last, "not-pressed") == 0 ||
 +        strcmp(result->last, "unclear") == 0 ? result->last : "refused";
-+    char usb_word[16];
++    char usb_word[POWER_USB_MAX];
 +    snprintf(usb_word, sizeof(usb_word), "%s", usb);
 +    for (char *space; (space = strchr(usb_word, ' ')) != NULL;) {
 +        *space = '-';
 +    }
-+    snprintf(text, size, "%spresses=%u state=%s last=%s picture=%s usb=%s\n",
++    /* The agent's clock. */
++    char ago[12] = "none";
++    if (result->last[0] != '\0' && button->seconds_ago >= 0) {
++        snprintf(ago, sizeof(ago), "%d", (int)button->seconds_ago);
++    }
++    snprintf(text, size,
++             "%spresses=%u state=%s last=%s picture=%s usb=%s ago=%s\n",
 +             STARTS[kind], (unsigned)button->presses,
 +             idle && !button->paired ? "no-button" : button->phase, last,
-+             picture ? "yes" : "no", usb_word);
++             picture ? "yes" : "no", usb_word, ago);
 +
 +    char part[POWER_TEXT_MAX];
 +    if (kind == POWER_TEXT_STARTED) {
 +        snprintf(part, sizeof(part),
 +                 "The press has started, and its result comes later. Call "
-+                 "power_status until state=idle. If presses=%u then, last is "
++                 "power_status with wait=30 until state=idle. If presses=%u then, last is "
 +                 "the result of this press. Do not call power again before "
 +                 "that.", (unsigned)button->presses);
 +        add(text, size, part);
@@ -2005,7 +2907,7 @@ index 0000000..c225e17
 +    if (pressing) {
 +        add(text, size,
 +            "A press is running. Most take less than a minute, a few up to "
-+            "five. Call power_status again until state=idle.");
++            "five. Call power_status again with wait=30 until state=idle.");
 +    } else if (!idle) {
 +        add(text, size,
 +            "A power button is being set up on this KVM right now, and it "
@@ -2018,6 +2920,21 @@ index 0000000..c225e17
 +            "on the KVM's web page. If the computer only sleeps, call power "
 +            "with wake.");
 +    } else {
++        if (strcmp(last, "pressed") == 0 || strcmp(last, "unclear") == 0) {
++            const bool known = button->seconds_ago >= 0;
++            if (known) {
++                snprintf(part, sizeof(part),
++                         "The last press ended %s seconds ago. ", ago);
++                add(text, size, part);
++            } else {
++                add(text, size, "The KVM has restarted since the last press. ");
++            }
++            snprintf(part, sizeof(part),
++                     "Call power_status with wait=30 again until something "
++                     "changes, for at least 3 minutes (%s), before you "
++                     "decide. ", known ? "ago=180" : "6 calls");
++            add(text, size, part);
++        }
 +        snprintf(part, sizeof(part), result->text, (unsigned)button->presses);
 +        add(text, size, part);
 +        if (!picture || strcmp(usb, "configured") != 0) {
@@ -2027,10 +2944,10 @@ index 0000000..c225e17
 +}
 diff --git a/components/webrtc_transport/power_text.h b/components/webrtc_transport/power_text.h
 new file mode 100644
-index 0000000..38ff424
+index 0000000..816e46f
 --- /dev/null
 +++ b/components/webrtc_transport/power_text.h
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,25 @@
 +/* What an AI agent reads about the computer's power button: one line for
 + * programs, then what it means and what to do next. */
 +#pragma once
@@ -2041,7 +2958,9 @@ index 0000000..38ff424
 +#include "jetkvm_power_button.h"
 +
 +/* The longest text with its NUL. */
-+#define POWER_TEXT_MAX 640
++#define POWER_TEXT_MAX 960
++/* A USB state of getUSBState, or "unknown". */
++#define POWER_USB_MAX 16
 +
 +typedef enum {
 +    POWER_TEXT_STATUS,
@@ -2088,10 +3007,10 @@ index 3b6f038..4d82830 100755
  node "${component_dir}/tests/check_acceptance_page.mjs"
 diff --git a/components/webrtc_transport/tests/test_power_text.c b/components/webrtc_transport/tests/test_power_text.c
 new file mode 100644
-index 0000000..fcf6eaf
+index 0000000..020ffa5
 --- /dev/null
 +++ b/components/webrtc_transport/tests/test_power_text.c
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,223 @@
 +#include <assert.h>
 +#include <stdint.h>
 +#include <stdio.h>
@@ -2100,6 +3019,7 @@ index 0000000..fcf6eaf
 +#include "power_text.h"
 +
 +static char text[POWER_TEXT_MAX];
++static int32_t ago = -1;
 +
 +static const char *say(power_text_kind_t kind, const char *why, bool paired,
 +                       const char *phase, uint32_t presses, const char *last,
@@ -2107,6 +3027,7 @@ index 0000000..fcf6eaf
 +{
 +    jetkvm_power_button_state_t button = {
 +        .paired = paired, .phase = phase, .presses = presses,
++        .seconds_ago = ago,
 +    };
 +    snprintf(button.last_press, sizeof(button.last_press), "%s", last);
 +    memset(text, 'x', sizeof(text));
@@ -2142,7 +3063,7 @@ index 0000000..fcf6eaf
 +static void test_results(void)
 +{
 +    say(POWER_TEXT_STATUS, NULL, true, "idle", 6, "pressed", true, "configured");
-+    line("presses=6 state=idle last=pressed picture=yes usb=configured");
++    line("presses=6 state=idle last=pressed picture=yes usb=configured ago=none");
 +    has("confirmed");
 +    has("force_off");
 +    has("presses=6");
@@ -2150,14 +3071,14 @@ index 0000000..fcf6eaf
 +    has_not(NO_PROOF);
 +
 +    say(POWER_TEXT_STATUS, NULL, true, "idle", 7, "not-pressed", false, "not attached");
-+    line("presses=7 state=idle last=not-pressed picture=no usb=not-attached");
++    line("presses=7 state=idle last=not-pressed picture=no usb=not-attached ago=none");
 +    has("did not happen");
 +    has("safe");
 +    has("presses=7");
 +    has(NO_PROOF);
 +
 +    say(POWER_TEXT_STATUS, NULL, true, "idle", 8, "unclear", true, "suspended");
-+    line("presses=8 state=idle last=unclear picture=yes usb=suspended");
++    line("presses=8 state=idle last=unclear picture=yes usb=suspended ago=none");
 +    has("may or may not");
 +    has("Look first");
 +    has("screenshot");
@@ -2165,10 +3086,50 @@ index 0000000..fcf6eaf
 +    has(NO_PROOF);
 +
 +    say(POWER_TEXT_STATUS, NULL, true, "idle", 9, "", false, "configured");
-+    line("presses=9 state=idle last=none picture=no usb=configured");
++    line("presses=9 state=idle last=none picture=no usb=configured ago=none");
 +    has("ten minutes");
 +    has("presses=9");
 +    has(NO_PROOF);
++}
++
++/* An agent has no clock and gives up after a few seconds. */
++static void test_waiting(void)
++{
++    static const char *const LASTS[] = { "pressed", "unclear" };
++    for (int i = 0; i < 2; ++i) {
++        ago = 42;
++        say(POWER_TEXT_STATUS, NULL, true, "idle", 6, LASTS[i], true, "configured");
++        char expected[96];
++        snprintf(expected, sizeof(expected), "presses=6 state=idle last=%s picture=yes usb=configured ago=42", LASTS[i]);
++        line(expected);
++        has("42 seconds ago");
++        has("wait=30");
++        has("for at least 3 minutes (ago=180)");
++        has("before you decide");
++        /* After a restart of the KVM nobody knows when it was. */
++        ago = -1;
++        say(POWER_TEXT_STATUS, NULL, true, "idle", 6, LASTS[i], true, "configured");
++        has_not("seconds ago");
++        has_not("ago=180");
++        has("for at least 3 minutes (6 calls)");
++    }
++    say(POWER_TEXT_STATUS, NULL, true, "idle", 6, "pressed", false, "not attached");
++    has("some minutes to start");
++    has("usb=configured after not-attached");
++    has("hangs needs force_off");
++    has("3 minutes after a short press");
++    ago = 7;
++    say(POWER_TEXT_STATUS, NULL, true, "idle", 6, "not-pressed", true, "configured");
++    line("presses=6 state=idle last=not-pressed picture=yes usb=configured ago=7");
++    /* A result from before must not lend its time to the running press. */
++    say(POWER_TEXT_STATUS, NULL, true, "pressing", 6, "pressed", true, "configured");
++    line("presses=6 state=pressing last=none picture=yes usb=configured ago=none");
++    has("wait=30");
++    say(POWER_TEXT_STATUS, NULL, true, "idle", 6, "", true, "configured");
++    line("presses=6 state=idle last=none picture=yes usb=configured ago=none");
++    ago = -1;
++    say(POWER_TEXT_STARTED, NULL, true, "pressing", 5, "", true, "configured");
++    has("wait=30");
 +}
 +
 +static void test_refusals(void)
@@ -2180,7 +3141,7 @@ index 0000000..fcf6eaf
 +    };
 +    for (size_t i = 0; i < sizeof(CAUSES) / sizeof(CAUSES[0]); ++i) {
 +        say(POWER_TEXT_STATUS, NULL, true, "idle", 3, CAUSES[i].last, true, "configured");
-+        line("presses=3 state=idle last=refused picture=yes usb=configured");
++        line("presses=3 state=idle last=refused picture=yes usb=configured ago=none");
 +        has("did not happen");
 +        has("person");
 +        has(CAUSES[i].words);
@@ -2190,23 +3151,23 @@ index 0000000..fcf6eaf
 +static void test_states(void)
 +{
 +    say(POWER_TEXT_STATUS, NULL, true, "pressing", 4, "", true, "configured");
-+    line("presses=4 state=pressing last=none picture=yes usb=configured");
++    line("presses=4 state=pressing last=none picture=yes usb=configured ago=none");
 +    has("Call power_status again");
 +
 +    /* A result from before must never pass for that of the running press. */
 +    say(POWER_TEXT_STATUS, NULL, true, "pressing", 4, "pressed", true, "configured");
-+    line("presses=4 state=pressing last=none picture=yes usb=configured");
++    line("presses=4 state=pressing last=none picture=yes usb=configured ago=none");
 +    has_not("confirmed");
 +
 +    say(POWER_TEXT_STATUS, NULL, false, "searching", 0, "", false, "attached");
-+    line("presses=0 state=searching last=none picture=no usb=attached");
++    line("presses=0 state=searching last=none picture=no usb=attached ago=none");
 +    has("being set up");
 +    say(POWER_TEXT_STATUS, NULL, true, "pairing", 0, "", false, "attached");
-+    line("presses=0 state=pairing last=none picture=no usb=attached");
++    line("presses=0 state=pairing last=none picture=no usb=attached ago=none");
 +    has("being set up");
 +
 +    say(POWER_TEXT_STATUS, NULL, false, "idle", 0, "", false, "attached");
-+    line("presses=0 state=no-button last=none picture=no usb=attached");
++    line("presses=0 state=no-button last=none picture=no usb=attached ago=none");
 +    has("person");
 +    has("wake");
 +    has_not("call power with press");
@@ -2215,18 +3176,18 @@ index 0000000..fcf6eaf
 +static void test_power(void)
 +{
 +    say(POWER_TEXT_STARTED, NULL, true, "pressing", 5, "", true, "configured");
-+    line("started presses=5 state=pressing last=none picture=yes usb=configured");
++    line("started presses=5 state=pressing last=none picture=yes usb=configured ago=none");
 +    has("has started");
 +    has("power_status");
 +    has("presses=5");
 +
 +    /* The press can be over before the answer is written. */
 +    say(POWER_TEXT_STARTED, NULL, true, "idle", 5, "not-pressed", true, "configured");
-+    line("started presses=5 state=idle last=not-pressed picture=yes usb=configured");
++    line("started presses=5 state=idle last=not-pressed picture=yes usb=configured ago=none");
 +    has("power_status");
 +
 +    say(POWER_TEXT_NOTHING_PRESSED, "The number of presses is 5 now.", true, "idle", 5, "unclear", true, "configured");
-+    line("nothing-pressed presses=5 state=idle last=unclear picture=yes usb=configured");
++    line("nothing-pressed presses=5 state=idle last=unclear picture=yes usb=configured ago=none");
 +    has("\nThis call pressed nothing. The number of presses is 5 now. ");
 +    has("Look first");
 +}
@@ -2242,6 +3203,7 @@ index 0000000..fcf6eaf
 +    memset(why, 'w', sizeof(why) - 1U);
 +    why[sizeof(why) - 1U] = '\0';
 +    size_t longest = 0;
++    ago = INT32_MAX;
 +    for (int kind = POWER_TEXT_STATUS; kind <= POWER_TEXT_NOTHING_PRESSED; ++kind) {
 +        for (size_t phase = 0; phase < 4; ++phase) {
 +            for (size_t last = 0; last < 9; ++last) {
@@ -2265,6 +3227,7 @@ index 0000000..fcf6eaf
 +int main(void)
 +{
 +    test_results();
++    test_waiting();
 +    test_refusals();
 +    test_states();
 +    test_power();
@@ -2273,10 +3236,10 @@ index 0000000..fcf6eaf
 +}
 diff --git a/components/webrtc_transport/tests/test_power_tools.py b/components/webrtc_transport/tests/test_power_tools.py
 new file mode 100644
-index 0000000..a140894
+index 0000000..86bfae9
 --- /dev/null
 +++ b/components/webrtc_transport/tests/test_power_tools.py
-@@ -0,0 +1,319 @@
+@@ -0,0 +1,439 @@
 +#!/usr/bin/env python3
 +"""Run the MCP tools power and power_status against a scripted power button."""
 +from pathlib import Path
@@ -2289,7 +3252,7 @@ index 0000000..a140894
 +source = (component / 'api_mcp.c').read_text()
 +
 +
-+def function(signature):
++def function(signature, source=source):
 +    start = source.index(signature)
 +    end = source.index('{', start) + 1
 +    depth = 1
@@ -2305,10 +3268,21 @@ index 0000000..a140894
 +
 +
 +assert '.role = JETKVM_API_ROLE_VIEW' in tool('power_status')
-+assert '.properties' not in tool('power_status')
++assert '{ "wait", "integer"' in tool('power_status')
++assert all('wait' in tool(name) for name in ('power_status', 'power'))
++assert 'wait=30' in source[source.index('MCP_INSTRUCTIONS[] ='):source.index('MCP_PROTOCOL_VERSIONS')]
 +assert '.role = JETKVM_API_ROLE_CONTROL' in tool('power')
 +assert 'POWER_ACTIONS[] = { "wake", "press", "force_off", NULL }' in source
 +assert 'has no power' not in source
++
++# setATXPowerAction without the number of presses: only over the data channel
++# of JetKVM's own page, never over the HTTP API.
++channels = (component / 'webrtc_data_channels.c').read_text()
++no_plain_press = 'context.power_button.press = NULL;'
++api = function('jetkvm_control_result_t webrtc_api_rpc_dispatch(', channels)
++assert api.index('rpc_context_build(') < api.index(no_plain_press) < api.index('jetkvm_control_handle_rpc_with_context(')
++assert channels.count('power_button.press = NULL') == 1
++assert 'context->power_button.press = jetkvm_power_button_press;' in channels
 +
 +stub = r'''
 +#include <assert.h>
@@ -2325,7 +3299,7 @@ index 0000000..a140894
 +typedef enum {
 +    JETKVM_VIDEO_SCREENSHOT_OK, JETKVM_VIDEO_SCREENSHOT_NO_SIGNAL, JETKVM_VIDEO_SCREENSHOT_SESSION_START,
 +} jetkvm_video_screenshot_result_t;
-+typedef struct { bool is_error; char text[640]; } tool_result_t;
++typedef struct { bool is_error; char text[POWER_TEXT_MAX]; } tool_result_t;
 +typedef struct { void *call; const cJSON *args; tool_result_t *result; } tool_run_t;
 +
 +/* The KVM and the computer. */
@@ -2338,7 +3312,9 @@ index 0000000..a140894
 +static bool ready_after_press;
 +static jetkvm_video_screenshot_result_t probe_result;
 +static uint32_t probe_ms;
-+static int probes, wakes;
++static int probes, wakes, looks;
++static int64_t press_ended_us;
++static int64_t ready_at_us, usb_at_us; /* when the computer changes, 0 for never */
 +static char pressed[64];
 +
 +static int64_t esp_timer_get_time(void) { return now_us; }
@@ -2349,7 +3325,10 @@ index 0000000..a140894
 +        phase = "idle";
 +        last = "pressed";
 +        ready = ready_after_press;
++        press_ended_us = now_us;
 +    }
++    if (ready_at_us != 0 && now_us >= ready_at_us) ready = !ready, ready_at_us = 0;
++    if (usb_at_us != 0 && now_us >= usb_at_us) usb = "configured", usb_at_us = 0;
 +}
 +static void api_delay_ms(uint32_t ms) { pass(ms); }
 +static jetkvm_video_screenshot_result_t jetkvm_video_screenshot(
@@ -2365,7 +3344,8 @@ index 0000000..a140894
 +void jetkvm_power_button_state(jetkvm_power_button_state_t *state)
 +{
 +    assert(available);
-+    *state = (jetkvm_power_button_state_t){ .paired = paired, .phase = phase, .presses = presses };
++    *state = (jetkvm_power_button_state_t){ .paired = paired, .phase = phase, .presses = presses,
++        .seconds_ago = press_ended_us != 0 && last[0] != '\0' ? (int32_t)((now_us - press_ended_us) / 1000000) : -1 };
 +    snprintf(state->last_press, sizeof(state->last_press), "%s", last);
 +}
 +const char *jetkvm_power_button_press_once(const char *action, uint32_t count)
@@ -2395,6 +3375,7 @@ index 0000000..a140894
 +    } else if (strcmp(method, "getVideoState") == 0) {
 +        *result = cJSON_CreateObject();
 +        cJSON_AddBoolToObject(*result, "ready", ready);
++        ++looks;
 +    } else {
 +        snprintf(error, capacity, "no answer");
 +    }
@@ -2432,7 +3413,8 @@ index 0000000..a140894
 +    refusal = NULL;
 +    probe_result = JETKVM_VIDEO_SCREENSHOT_OK;
 +    probe_ms = 20;
-+    probes = wakes = 0;
++    probes = wakes = looks = 0;
++    press_ended_us = ready_at_us = usb_at_us = 0;
 +    pressed[0] = '\0';
 +}
 +static void running(int64_t ms)
@@ -2455,7 +3437,7 @@ index 0000000..a140894
 +    last = "unclear";
 +    const int64_t start = now_us;
 +    assert(call(tool_power_status, NULL));
-+    line("presses=5 state=idle last=unclear picture=yes usb=configured");
++    line("presses=5 state=idle last=unclear picture=yes usb=configured ago=none");
 +    assert(ms_since(start) < 100);
 +}
 +static void status_waits_for_the_end_of_a_press(void)
@@ -2465,7 +3447,7 @@ index 0000000..a140894
 +    ready_after_press = false;
 +    const int64_t start = now_us;
 +    assert(call(tool_power_status, NULL));
-+    line("presses=5 state=idle last=pressed picture=no usb=configured");
++    line("presses=5 state=idle last=pressed picture=no usb=configured ago=0");
 +    assert(ms_since(start) >= 4000 && ms_since(start) < 5000);
 +}
 +static void status_waits_ten_seconds_at_most(void)
@@ -2477,8 +3459,105 @@ index 0000000..a140894
 +        probe_ms = PROBES[i];
 +        const int64_t start = now_us;
 +        assert(call(tool_power_status, NULL));
-+        line("presses=5 state=pressing last=none picture=yes usb=configured");
++        line("presses=5 state=pressing last=none picture=yes usb=configured ago=none");
 +        assert(ms_since(start) >= 9500 && ms_since(start) <= 10500);
++    }
++}
++static void between(int64_t value, int64_t least, int64_t most)
++{
++    if (value < least || value > most) fprintf(stderr, "%lld is not between %lld and %lld\n", (long long)value, (long long)least, (long long)most);
++    assert(value >= least && value <= most);
++}
++static void wait_ends_when_something_happens(void)
++{
++    /* the picture */
++    begin();
++    ready = false;
++    probe_result = JETKVM_VIDEO_SCREENSHOT_NO_SIGNAL;
++    ready_at_us = now_us + 12000000;
++    int64_t start = now_us;
++    assert(call(tool_power_status, "{\"wait\":30}"));
++    line("presses=5 state=idle last=none picture=yes usb=configured ago=none");
++    between(ms_since(start), 12000, 13500);
++    begin();
++    ready_at_us = now_us + 5000000;
++    start = now_us;
++    assert(call(tool_power_status, "{\"wait\":30}"));
++    line("presses=5 state=idle last=none picture=no usb=configured ago=none");
++    between(ms_since(start), 5000, 6500);
++    /* the USB connection */
++    begin();
++    usb = "not attached";
++    usb_at_us = now_us + 20000000;
++    start = now_us;
++    assert(call(tool_power_status, "{\"wait\":30}"));
++    line("presses=5 state=idle last=none picture=yes usb=configured ago=none");
++    between(ms_since(start), 20000, 21500);
++    /* the end of a press */
++    begin();
++    running(15000);
++    start = now_us;
++    assert(call(tool_power_status, "{\"wait\":30}"));
++    line("presses=5 state=idle last=pressed picture=yes usb=configured ago=0");
++    between(ms_since(start), 15000, 15500);
++}
++static void wait_ends_after_its_time(void)
++{
++    static const struct { const char *json; int64_t least, most; } TIMES[] = {
++        { "{\"wait\":0}", 0, 100 }, { "{\"wait\":1}", 1000, 1300 }, { "{\"wait\":30}", 30000, 30300 }, { "{}", 0, 100 },
++    };
++    for (size_t i = 0; i < sizeof(TIMES) / sizeof(TIMES[0]); ++i) {
++        begin();
++        const int64_t start = now_us;
++        assert(call(tool_power_status, TIMES[i].json));
++        line("presses=5 state=idle last=none picture=yes usb=configured ago=none");
++        between(ms_since(start), TIMES[i].least, TIMES[i].most);
++        /* one screenshot at most, and one look at the picture a second */
++        assert(probes == 1);
++        between(looks, 0, TIMES[i].most / 1000 + 2);
++    }
++    /* The picture probe is part of the time: the capture sleeps 30 seconds after it, and that is no change. */
++    begin();
++    probe_ms = 8000;
++    int64_t start = now_us;
++    assert(call(tool_power_status, "{\"wait\":30}"));
++    between(ms_since(start), 30000, 30300);
++    /* A press that goes on, and no time to wait for it. */
++    begin();
++    running(60000);
++    start = now_us;
++    assert(call(tool_power_status, "{\"wait\":0}"));
++    line("presses=5 state=pressing last=none picture=yes usb=configured ago=none");
++    between(ms_since(start), 0, 100);
++    /* Without wait only the press counts, as before. */
++    begin();
++    running(6000);
++    ready_at_us = now_us + 2000000;
++    start = now_us;
++    assert(call(tool_power_status, NULL));
++    line("presses=5 state=idle last=pressed picture=yes usb=configured ago=0");
++    between(ms_since(start), 6000, 6300);
++}
++static void a_picture_that_only_the_probe_sees_is_no_change(void)
++{
++    begin();
++    ready = false; /* the probe says yes */
++    const int64_t start = now_us;
++    assert(call(tool_power_status, "{\"wait\":10}"));
++    line("presses=5 state=idle last=none picture=yes usb=configured ago=none");
++    between(ms_since(start), 10000, 10300);
++}
++static void a_wrong_wait_does_nothing(void)
++{
++    static const char *const WRONG[] = { "-1", "31", "1.5", "\"20\"", "true", "null", "[5]", "1e400" };
++    for (size_t i = 0; i < sizeof(WRONG) / sizeof(WRONG[0]); ++i) {
++        char json[64];
++        snprintf(json, sizeof(json), "{\"wait\":%s}", WRONG[i]);
++        begin();
++        const int64_t start = now_us;
++        assert(!call(tool_power_status, json));
++        assert(strstr(result.text, "wait must be a whole number of seconds from 0 to 30"));
++        assert(now_us == start && probes == 0 && looks == 0);
 +    }
 +}
 +static void status_says_what_the_picture_is(void)
@@ -2487,17 +3566,17 @@ index 0000000..a140894
 +    begin();
 +    ready = false;
 +    assert(call(tool_power_status, NULL));
-+    line("presses=5 state=idle last=none picture=yes usb=configured");
++    line("presses=5 state=idle last=none picture=yes usb=configured ago=none");
 +    begin();
 +    probe_result = JETKVM_VIDEO_SCREENSHOT_NO_SIGNAL;
 +    usb = "not attached";
 +    assert(call(tool_power_status, NULL));
-+    line("presses=5 state=idle last=none picture=no usb=not-attached");
++    line("presses=5 state=idle last=none picture=no usb=not-attached ago=none");
 +    begin();
 +    probe_result = JETKVM_VIDEO_SCREENSHOT_SESSION_START;
 +    usb = NULL;
 +    assert(call(tool_power_status, NULL));
-+    line("presses=5 state=idle last=none picture=yes usb=unknown");
++    line("presses=5 state=idle last=none picture=yes usb=unknown ago=none");
 +}
 +static void a_press_starts_and_returns(void)
 +{
@@ -2510,17 +3589,17 @@ index 0000000..a140894
 +        const int64_t start = now_us;
 +        assert(call(tool_power, CALLS[i][0]));
 +        assert(strcmp(pressed, CALLS[i][1]) == 0);
-+        line("started presses=6 state=pressing last=none picture=yes usb=configured");
++        line("started presses=6 state=pressing last=none picture=yes usb=configured ago=none");
 +        assert(ms_since(start) < 500 && probes == 0);
 +        /* the same call again */
 +        assert(!call(tool_power, CALLS[i][0]));
 +        assert(strcmp(pressed, CALLS[i][1]) == 0);
-+        line("nothing-pressed presses=6 state=pressing last=none picture=yes usb=configured");
++        line("nothing-pressed presses=6 state=pressing last=none picture=yes usb=configured ago=none");
 +        assert(strstr(result.text, "presses=5"));
 +        pass(6000);
 +        assert(!call(tool_power, CALLS[i][0]));
 +        assert(strcmp(pressed, CALLS[i][1]) == 0);
-+        line("nothing-pressed presses=6 state=idle last=pressed picture=yes usb=configured");
++        line("nothing-pressed presses=6 state=idle last=pressed picture=yes usb=configured ago=0");
 +    }
 +}
 +static void a_call_without_a_good_number_presses_nothing(void)
@@ -2536,7 +3615,7 @@ index 0000000..a140894
 +        begin();
 +        assert(!call(tool_power, CALLS[i]));
 +        assert(pressed[0] == '\0' && wakes == 0);
-+        line("nothing-pressed presses=5 state=idle last=none picture=yes usb=configured");
++        line("nothing-pressed presses=5 state=idle last=none picture=yes usb=configured ago=none");
 +        assert(strstr(result.text, "power_status") || strstr(result.text, "force_off"));
 +    }
 +}
@@ -2546,23 +3625,23 @@ index 0000000..a140894
 +    paired = false;
 +    refusal = "No power button is set up";
 +    assert(!call(tool_power, "{\"action\":\"press\",\"presses\":5}"));
-+    line("nothing-pressed presses=5 state=no-button last=none picture=yes usb=configured");
++    line("nothing-pressed presses=5 state=no-button last=none picture=yes usb=configured ago=none");
 +    begin();
 +    phase = "searching";
 +    refusal = "Busy";
 +    assert(!call(tool_power, "{\"action\":\"press\",\"presses\":5}"));
-+    line("nothing-pressed presses=5 state=searching last=none picture=yes usb=configured");
++    line("nothing-pressed presses=5 state=searching last=none picture=yes usb=configured ago=none");
 +    begin();
 +    refusal = "Out of memory";
 +    assert(!call(tool_power, "{\"action\":\"press\",\"presses\":5}"));
-+    line("nothing-pressed presses=5 state=idle last=none picture=yes usb=configured");
++    line("nothing-pressed presses=5 state=idle last=none picture=yes usb=configured ago=none");
 +    assert(strstr(result.text, "Out of memory"));
 +    begin();
 +    available = false;
 +    assert(!call(tool_power, "{\"action\":\"press\",\"presses\":0}"));
-+    line("nothing-pressed presses=0 state=no-button last=none picture=yes usb=configured");
++    line("nothing-pressed presses=0 state=no-button last=none picture=yes usb=configured ago=none");
 +    assert(call(tool_power_status, NULL));
-+    line("presses=0 state=no-button last=none picture=yes usb=configured");
++    line("presses=0 state=no-button last=none picture=yes usb=configured ago=none");
 +}
 +static void wake_stays_as_it_was(void)
 +{
@@ -2575,6 +3654,10 @@ index 0000000..a140894
 +    status_answers_at_once_without_a_press();
 +    status_waits_for_the_end_of_a_press();
 +    status_waits_ten_seconds_at_most();
++    wait_ends_when_something_happens();
++    wait_ends_after_its_time();
++    a_picture_that_only_the_probe_sees_is_no_change();
++    a_wrong_wait_does_nothing();
 +    status_says_what_the_picture_is();
 +    a_press_starts_and_returns();
 +    a_call_without_a_good_number_presses_nothing();
@@ -2583,7 +3666,7 @@ index 0000000..a140894
 +    puts("MCP tools power and power_status: OK");
 +}
 +'''
-+defines = ''.join(re.findall(r'^#define MCP_PRESS_\w+ .*\n', source, re.M))
++defines = ''.join(re.findall(r'^#define MCP_(?:PRESS|WAIT)_\w+ .*\n', source, re.M))
 +signatures = ['static bool fail(', 'static const char *arg_text(']
 +signatures += [match.group(0) for match in re.finditer(r'^static [\w *]+?\b(?:power_\w+|tool_power\w*)\(', source, re.M)]
 +code = stub + defines + '\n'.join(function(signature) for signature in signatures) + test
@@ -2597,7 +3680,7 @@ index 0000000..a140894
 +                    '-o', str(path / 'test')], check=True)
 +    subprocess.run([str(path / 'test')], check=True)
 diff --git a/components/webrtc_transport/webrtc_data_channels.c b/components/webrtc_transport/webrtc_data_channels.c
-index a47a7e0..ab549d0 100644
+index a47a7e0..82eed6f 100644
 --- a/components/webrtc_transport/webrtc_data_channels.c
 +++ b/components/webrtc_transport/webrtc_data_channels.c
 @@ -1,3 +1,4 @@
@@ -2623,8 +3706,17 @@ index a47a7e0..ab549d0 100644
  }
  
  /* The buffers that a control context points into. */
+@@ -1880,6 +1892,8 @@ jetkvm_control_result_t webrtc_api_rpc_dispatch(
+     };
+     context.keyboard_macros.run = api_run_keyboard_macro;
+     context.keyboard_macros.ctx = effects;
++    /* A call can wait here behind another one, or come twice (rpc_power.c). */
++    context.power_button.press = NULL;
+     /* The peer task owns the transport's scratch. This call lists the files
+      * into its own reply buffer, which the dispatcher fills only later. */
+     context.virtual_media.list_files = rpc_list_virtual_media_files_api_adapter;
 diff --git a/docs/api.md b/docs/api.md
-index d15d097..b1be74e 100644
+index d15d097..d56e452 100644
 --- a/docs/api.md
 +++ b/docs/api.md
 @@ -101,7 +101,8 @@ The role of the token sets the tools that the agent gets.
@@ -2637,7 +3729,7 @@ index d15d097..b1be74e 100644
  | `mount_image` | Control | Connect a disk image from a URL as a virtual USB drive. |
  | `unmount_image` | Control | Remove the virtual USB drive. |
  | `terminal` | Control | Run commands in a shell on the computer, as text. Needs OS Services. |
-@@ -117,6 +118,36 @@ The role of the token sets the tools that the agent gets.
+@@ -117,6 +118,38 @@ The role of the token sets the tools that the agent gets.
  - `paste_text` and `copy_text` use the clipboard of the connected computer. They need OS Services on that computer, with clipboard sharing on. Without it, the call returns an error that tells the agent to use `type_text` or to read the text from a screenshot. `copy_text` returns the text that is on the clipboard, so the agent selects the text and presses the copy shortcut first.
  - A failed tool call returns a result with `isError` and a message that says what to do.
  
@@ -2648,11 +3740,12 @@ index d15d097..b1be74e 100644
 +1. `power_status` gives `presses`, the number of presses so far.
 +1. `power` with `press` or `force_off` needs that number. It presses only while the number is still the current one, so a call that arrives twice, or that is sent again after a lost answer, presses once. It returns when the press has started.
 +1. `power_status` gives the result when `state` is `idle`. While a press runs, the call waits a maximum of 10 seconds for its end.
++1. `power_status` with `wait` (0 to 30 seconds) also waits for the computer: it returns when a press ends or when the picture or the USB connection changes, at the latest after that time. A computer can take minutes to start, so call it again until something changes.
 +
 +The text of both tools starts with one line for programs. The rest of the text says what the line means and what to do next.
 +
 +```
-+presses=6 state=idle last=pressed picture=yes usb=configured
++presses=6 state=idle last=pressed picture=yes usb=configured ago=42
 +```
 +
 +| Field | Values |
@@ -2662,6 +3755,7 @@ index d15d097..b1be74e 100644
 +| `last` | `pressed`: the button device confirmed the press, which does not prove that the computer reacted. `not-pressed`: nothing happened, and it is safe to press again. `unclear`: the press may have happened, so look at the computer first. `refused`: nothing happened, and a person has to look at the button device. `none`: no result, or older than 10 minutes, or a press is running. |
 +| `picture` | `yes` or `no`: whether the computer sends a picture. Video capture stops when nobody uses it, and only `power_status` starts it. In the answer of `power`, `no` can also mean that capture is off. |
 +| `usb` | The state of `getUSBState`, with `-` for the space: `configured`, `suspended`, `addressed`, `attached` or `not-attached`. `unknown` when it cannot be read. |
++| `ago` | Seconds since the last press ended. `none` when `last` is `none`, or when the Mini has restarted since that press. |
 +
 +A computer can be on without a picture and without a USB connection.
 +
@@ -2669,12 +3763,12 @@ index d15d097..b1be74e 100644
 +
 +If the Mini cannot save the new number, `power` does not press, and the result is `not-pressed`: after a restart, the same call would press a second time.
 +
-+Scripts can do the same through `/api/rpc`. `getPowerButton` returns `presses`, `phase` and `lastPress`. `setATXPowerAction` takes `action` (`power-short` or `power-long`) and the optional `presses`. Without `presses`, each call presses.
++Scripts can do the same through `/api/rpc`. `getPowerButton` returns `presses`, `phase` and `lastPress`. `setATXPowerAction` needs `action` (`power-short` or `power-long`) and `presses`, the number from `getPowerButton`. Without `presses` it returns an error and does not press: calls wait for each other, so one can press long after it was sent, and a call that is sent again after a lost answer would press a second time.
 +
  ## Roles
  
  Each token has one role. A role includes the methods of the roles before it.
-@@ -124,7 +155,7 @@ Each token has one role. A role includes the methods of the roles before it.
+@@ -124,7 +157,7 @@ Each token has one role. A role includes the methods of the roles before it.
  | Role | The token can |
  |---|---|
  | View | Read the state of the Mini and of the connected computer. |
@@ -2683,16 +3777,18 @@ index d15d097..b1be74e 100644
  | Admin | Change the settings of the Mini, update it, and reset it. |
  
  A method that is not in the View or Control list needs the Admin role.
-@@ -177,7 +208,7 @@ The methods are the methods of the web UI. They follow the firmware version, and
+@@ -177,8 +210,8 @@ The methods are the methods of the web UI. They follow the firmware version, and
  
  ## Differences from the JetKVM
  
 -- The Mini has no power control extension, no serial console extension, and no shell of its own. The MCP server has no `serial` and `shell` tools, and `power` has the `wake` action only.
-+- The Mini has no serial console extension and no shell of its own. Its power control extension presses the power button through a Bluetooth relay board or a SwitchBot Bot, with `setATXPowerAction` and `getPowerButton`. The MCP server has no `serial` and `shell` tools. On the Mini, `power` has the actions `press`, `force_off` and `wake`, `press` and `force_off` need `presses`, and the state comes from `power_status`.
- - The Mini runs one API call at a time. While a `terminal` call waits for output, the other calls wait.
+-- The Mini runs one API call at a time. While a `terminal` call waits for output, the other calls wait.
++- The Mini has no serial console extension and no shell of its own. Its power control extension presses the power button through a Bluetooth relay board or a SwitchBot Bot, with `setATXPowerAction` and `getPowerButton`. The MCP server has no `serial` and `shell` tools. On the Mini, `power` has the actions `press`, `force_off` and `wake`, `press` and `force_off` need `presses`, and the state comes from `power_status`. `setATXPowerAction` needs `presses` too.
++- The Mini runs one API call at a time. While a `terminal` call waits for output, or `power_status` for the computer, the other calls wait.
  - The Mini limits the rate of the output that `terminal` reads. The JetKVM does not.
  - `list_methods` gives the method names without their parameters.
-@@ -200,15 +231,15 @@ components/jetkvm_api/tests/test_api_reference.py --update
+ - The Mini keeps a maximum of 16 tokens.
+@@ -200,15 +233,15 @@ components/jetkvm_api/tests/test_api_reference.py --update
  <!-- methods:start -->
  ### View
  
