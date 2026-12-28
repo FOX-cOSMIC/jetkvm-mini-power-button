@@ -26,8 +26,11 @@ for what in "$@"; do
       if [ ! -e "$PB_WORK/mini/frontend/jetkvm-ui/dist-p4" ]; then
         (cd "$PB_WORK/mini/frontend/jetkvm-ui" && HUSKY=0 npm ci && npm run build:device -- --outDir dist-p4)
       fi
-      echo "building $PB_WORK/run/build_mini.log"
-      (cd "$PB_WORK/mini" && idf.py -B build-wifi -DJETKVM_BOARD_VARIANT=wifi build > "$PB_WORK/run/build_mini.log" 2>&1) || { tail -30 "$PB_WORK/run/build_mini.log"; exit 1; } ;;
+      log=$PB_WORK/run/build_mini.log
+      echo "building $log"
+      mini() { (cd "$PB_WORK/mini" && idf.py -B build-wifi -DJETKVM_BOARD_VARIANT=wifi build > "$log" 2>&1); }
+      # in a new folder, JetKVM's build stops once and asks to be started again
+      mini || { grep -q "sdkconfig predates" "$log" && mini; } || { tail -30 "$log"; exit 1; } ;;
     *) echo "unknown: $what"; exit 1 ;;
   esac
 done

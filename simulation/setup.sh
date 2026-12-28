@@ -6,6 +6,7 @@
 # Needs git, cmake, ninja, Python 3.11 or newer and the libraries of QEMU (README); for "mini" Node.js 22.
 # Takes 5 to 15 GB. After an interruption, start it again.
 set -e
+for tool in git curl cmake ninja; do command -v $tool > /dev/null || { echo "$tool is needed"; exit 1; }; done
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || { echo "Python 3.11 or newer is needed"; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd); repo=$(dirname "$here")
 export PB_WORK=${PB_WORK:-$repo/.work}
@@ -13,6 +14,7 @@ unset IDF_PATH IDF_PYTHON_ENV_PATH # of another ESP-IDF that is active in this t
 mkdir -p "$PB_WORK/run"; cd "$PB_WORK"
 wants() { case " $wanted " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 wanted="$*"
+if wants mini && ! command -v npm > /dev/null; then echo "Node.js is needed"; exit 1; fi
 
 fetch_idf() { # version, folder, chips
   if [ ! -e "$2" ]; then
