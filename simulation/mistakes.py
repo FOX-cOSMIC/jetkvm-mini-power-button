@@ -44,7 +44,7 @@ MISTAKES = {
         'pairing.py after_wifi_setup 2', "pairing: 'not-reached' instead of 'paired'"),
     'command stays valid': ('board', BOARD, [('.nonce = new_nonce() };', '.nonce = 7 };')],
         'attack.py', 'FAILED lost command'),
-    'a restart forgets the press': ('kvm', BUTTON, [('    set_last_press("unclear");\n', '')],
+    'a restart forgets the press': ('kvm', BUTTON, [('saved = set_last_press("unclear");\n', 'saved = true;\n')],
         'pairing.py kvm_power_cut 6', 'after the restart'),
     'no memory of presses': ('board', BOARD, [('    s_status.last_id = id;\n', '    s_status.last_id = 0;\n')],
         'press.py cut 3 2', 'presses for 1 taps'),
