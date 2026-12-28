@@ -9,7 +9,7 @@ from chips import PRESS_MS, expect
 from pairing import BUSY
 
 STATUS = re.compile(r'presses=(?P<presses>\d+) state=(?P<state>idle|pressing|searching|pairing|no-button) '
-                    r'last=(?P<last>pressed|not-pressed|unclear|refused|none) picture=(?P<picture>yes|no) usb=(?P<usb>[a-z-]+)'
+                    r'last=(?P<last>pressed|not-pressed|unclear|refused|none) picture=(?P<picture>yes|no|unknown) usb=(?P<usb>[a-z-]+)'
                     r'(?: ago=(?P<ago>\d+|none))?(?: action=(?P<action>press|force_off|none))?')
 SHORT, LONG = PRESS_MS['power-short'], PRESS_MS['power-long']
 

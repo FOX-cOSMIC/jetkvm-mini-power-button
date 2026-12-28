@@ -623,7 +623,7 @@ index 0000000..3367b50
 +bool wifi_link_watch_dead(wifi_link_watch_t *watch, uint32_t join, bool address,
 +                          uint32_t gateway, bool answered);
 diff --git a/components/jetkvm_c5_wifi/jetkvm_c5_wifi.c b/components/jetkvm_c5_wifi/jetkvm_c5_wifi.c
-index fb0cfa3..0fdccdb 100644
+index fb0cfa3..875649b 100644
 --- a/components/jetkvm_c5_wifi/jetkvm_c5_wifi.c
 +++ b/components/jetkvm_c5_wifi/jetkvm_c5_wifi.c
 @@ -21,7 +21,9 @@
@@ -1084,7 +1084,7 @@ index fb0cfa3..0fdccdb 100644
      memset(&config, 0, sizeof(config));
      if (result == C5_JOIN_OK) {
          jetkvm_board_network_set_wifi_joining(NULL);
-@@ -2049,20 +2266,31 @@ static wifi_network_security_t c5_security(wifi_auth_mode_t authmode)
+@@ -2049,20 +2266,32 @@ static wifi_network_security_t c5_security(wifi_auth_mode_t authmode)
   * result would end this wait with a partial list. Setup started from the
   * menu also stops it, so the device leaves for setup at once, and so does a
   * start of access point mode. `config` selects what to scan (NULL: every
@@ -1093,10 +1093,11 @@ index fb0cfa3..0fdccdb 100644
 + *
 + * The scan first waits for the power button's turn on Bluetooth. Only then
 + * does it set s_scan_active, which stops the watch over the radio chip; the
-+ * caller clears it when it has read the list. */
++ * caller clears it when it has read the list, or scans again. */
  static esp_err_t c5_scan_start_and_wait(const wifi_scan_config_t *config, bool stop_for_phone)
  {
      esp_err_t error = ESP_FAIL;
++    __atomic_store_n(&s_scan_active, false, __ATOMIC_RELEASE);
 +    c5_search_begin();
 +    __atomic_store_n(&s_scan_active, true, __ATOMIC_RELEASE);
      c5_conn_clear(C5_NOTIFY_SCAN_DONE | C5_NOTIFY_BLE_CENTRAL);
@@ -1118,7 +1119,7 @@ index fb0cfa3..0fdccdb 100644
          return error;
      }
      uint32_t wake = C5_NOTIFY_SCAN_DONE | C5_NOTIFY_SETUP_START | C5_NOTIFY_AP_START |
-@@ -2087,6 +2315,7 @@ static esp_err_t c5_scan_start_and_wait(const wifi_scan_config_t *config, bool s
+@@ -2087,6 +2316,7 @@ static esp_err_t c5_scan_start_and_wait(const wifi_scan_config_t *config, bool s
              error = ESP_ERR_NOT_FINISHED;
          }
      }
@@ -1126,7 +1127,7 @@ index fb0cfa3..0fdccdb 100644
      c5_conn_clear(C5_NOTIFY_SCAN_DONE | C5_NOTIFY_BLE_CENTRAL);
      return error;
  }
-@@ -2164,6 +2393,7 @@ static size_t c5_ask_hidden(const wifi_network_list_t *snapshot, wifi_network_se
+@@ -2164,6 +2394,7 @@ static size_t c5_ask_hidden(const wifi_network_list_t *snapshot, wifi_network_se
          /* The scan failed, or a phone connected for setup and needs the radio. */
          if (error != ESP_OK) break;
      }
@@ -1134,7 +1135,7 @@ index fb0cfa3..0fdccdb 100644
      free(records);
      return found;
  }
-@@ -2200,7 +2430,6 @@ static size_t c5_scan(wifi_network_list_t *snapshot, wifi_network_candidate_t *c
+@@ -2200,7 +2431,6 @@ static size_t c5_scan(wifi_network_list_t *snapshot, wifi_network_candidate_t *c
      /* Online, the scan also lists hidden APs (with an empty name), so it
       * shows whether the joined AP sends its network's name. */
      const wifi_scan_config_t with_hidden = {.show_hidden = true};
@@ -1142,7 +1143,7 @@ index fb0cfa3..0fdccdb 100644
      esp_err_t error = cache ? c5_scan_start_and_wait(online ? &with_hidden : NULL, stop_for_phone)
                              : ESP_ERR_NO_MEM;
      if (error == ESP_OK) {
-@@ -2508,7 +2737,7 @@ static esp_err_t c5_prov_start(void)
+@@ -2508,7 +2738,7 @@ static esp_err_t c5_prov_start(void)
      if (error != ESP_OK) {
          /* Deinit also stops a service that started. */
          if (network_prov_mgr_deinit() == ESP_OK) s_provisioning_manager_initialized = false;
@@ -1151,7 +1152,7 @@ index fb0cfa3..0fdccdb 100644
          jetkvm_board_network_set_wifi_setup(false, NULL);
      }
      return error;
-@@ -2609,7 +2838,8 @@ static c5_conn_state_t c5_conn_connected(wifi_saved_network_t *current)
+@@ -2609,7 +2839,8 @@ static c5_conn_state_t c5_conn_connected(wifi_saved_network_t *current)
      }
      if (__atomic_load_n(&s_station_connected, __ATOMIC_ACQUIRE)) {
          uint32_t bits = c5_conn_wait(C5_NOTIFY_DISCONNECTED | C5_NOTIFY_RESCAN |
@@ -1161,7 +1162,7 @@ index fb0cfa3..0fdccdb 100644
                                       s_conn_hidden_checks > 0U ? C5_OFFLINE_RESCAN_MS : UINT32_MAX);
          if (bits == 0U) s_conn_hidden_check_due = true;
          if ((bits & C5_NOTIFY_COMMANDS) != 0U) {
-@@ -2622,7 +2852,10 @@ static c5_conn_state_t c5_conn_connected(wifi_saved_network_t *current)
+@@ -2622,7 +2853,10 @@ static c5_conn_state_t c5_conn_connected(wifi_saved_network_t *current)
              c5_conn_disconnect();
              return C5_CONN_SCAN;
          }
@@ -1173,7 +1174,7 @@ index fb0cfa3..0fdccdb 100644
              c5_conn_clear(C5_NOTIFY_SCAN_REQUEST);
              wifi_network_list_t snapshot;
              wifi_network_candidate_t candidates[WIFI_NETWORK_LIST_MAX];
-@@ -3096,7 +3329,6 @@ static uint8_t c5_ap_survey(void)
+@@ -3096,7 +3330,6 @@ static uint8_t c5_ap_survey(void)
      wifi_access_point_neighbor_t *neighbors = NULL;
      uint16_t count = 0;
  
@@ -1181,7 +1182,7 @@ index fb0cfa3..0fdccdb 100644
      esp_err_t error = c5_scan_start_and_wait(&config, false);
      if (error == ESP_OK) error = esp_wifi_scan_get_ap_num(&count);
      if (error == ESP_OK) {
-@@ -3599,6 +3831,10 @@ static esp_err_t c5_wifi_start_impl(void)
+@@ -3599,6 +3832,10 @@ static esp_err_t c5_wifi_start_impl(void)
          goto cleanup;
      }
  
@@ -1192,7 +1193,7 @@ index fb0cfa3..0fdccdb 100644
      /* The task scans, joins the strongest saved network and starts BLE
       * setup when none connects. An empty list goes straight to BLE setup.
       * Its stack is in LP (RTC) RAM, which is slow but stays usable while an
-@@ -3623,7 +3859,7 @@ cleanup:
+@@ -3623,7 +3860,7 @@ cleanup:
          s_provisioning_manager_initialized = false;
      }
      s_provisioning_active = false;
@@ -1228,10 +1229,10 @@ index f9cfb6d..a5d710c 100755
  python3 "$component_dir/tests/test_provisioned_network_save.py"
 diff --git a/components/jetkvm_c5_wifi/tests/test_bluetooth_turns.py b/components/jetkvm_c5_wifi/tests/test_bluetooth_turns.py
 new file mode 100644
-index 0000000..c05d1f3
+index 0000000..c50813a
 --- /dev/null
 +++ b/components/jetkvm_c5_wifi/tests/test_bluetooth_turns.py
-@@ -0,0 +1,463 @@
+@@ -0,0 +1,474 @@
 +#!/usr/bin/env python3
 +"""Run the production search, join and Bluetooth switch as two tasks on a
 +virtual clock: the power button's Bluetooth and a Wi-Fi search never overlap,
@@ -1551,7 +1552,18 @@ index 0000000..c05d1f3
 +    }
 +    jetkvm_c5_wifi_bt_release();
 +}
-+static void the_radio_chip_is_watched_meanwhile(void) { run(scan_at_1_s, looks_at_the_watch); }
++/* The next hidden network is asked for before the caller clears the flag. */
++static void another_scan_at_1_s(void)
++{
++    vTaskDelay(1000);
++    s_scan_active = true;
++    one_scan();
++}
++static void the_radio_chip_is_watched_meanwhile(void)
++{
++    run(scan_at_1_s, looks_at_the_watch);
++    run(another_scan_at_1_s, looks_at_the_watch);
++}
 +
 +/* ---- Limits ---- */
 +static void endless_search(void)
@@ -2486,7 +2498,7 @@ index e63d083..cbf6448 100644
      JETKVM_HTTP_SERVER_TASK_PRIORITY=${JETKVM_HTTP_SERVER_TASK_PRIORITY}
  )
 diff --git a/components/webrtc_transport/api_mcp.c b/components/webrtc_transport/api_mcp.c
-index cde8f16..4a05455 100644
+index cde8f16..c5581da 100644
 --- a/components/webrtc_transport/api_mcp.c
 +++ b/components/webrtc_transport/api_mcp.c
 @@ -17,7 +17,9 @@
@@ -2532,7 +2544,7 @@ index cde8f16..4a05455 100644
      /* A text too long for `text`; it replaces it. It is long_text_heap, or
       * a string of long_text_json. */
      const char *long_text;
-@@ -904,21 +914,188 @@ static bool tool_paste_text(tool_run_t *run)
+@@ -904,21 +914,198 @@ static bool tool_paste_text(tool_run_t *run)
          (unsigned)utf8_characters(text), keys);
  }
  
@@ -2565,24 +2577,23 @@ index cde8f16..4a05455 100644
 +    return "No power button";
 +}
 +
-+/* What the web UI shows. Video capture sleeps when nobody watches, and then
-+ * this is false whatever the computer sends. */
-+static bool power_picture(tool_run_t *run)
++/* What the web UI shows. With power saving, video capture sleeps when nobody
++ * watches, and then this says nothing about the computer. */
++static power_picture_t power_picture(tool_run_t *run)
 +{
 +    cJSON *video = NULL;
 +    char error[160];
 +    if (!call_method(run, "getVideoState", NULL, false, &video, error,
                       sizeof(error))) {
 -        return fail(run, "%s", error);
-+        return false;
-     }
--    cJSON_Delete(result);
--    activity(run, "Sent a wake signal");
--    return after_action(run, "Did the power action wake.");
++        return POWER_PICTURE_UNKNOWN;
++    }
 +    const bool ready =
 +        cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(video, "ready"));
 +    cJSON_Delete(video);
-+    return ready;
++    return ready ? POWER_PICTURE_YES :
++        jetkvm_video_is_sleep_active() ? POWER_PICTURE_UNKNOWN :
++        POWER_PICTURE_NO;
 +}
 +
 +static void power_usb(tool_run_t *run, char usb[POWER_USB_MAX])
@@ -2599,7 +2610,7 @@ index cde8f16..4a05455 100644
 +static void power_answer(tool_run_t *run, power_text_kind_t kind,
 +                         const char *why,
 +                         const jetkvm_power_button_state_t *button,
-+                         bool picture)
++                         power_picture_t picture)
 +{
 +    char usb[POWER_USB_MAX];
 +    power_usb(run, usb);
@@ -2626,8 +2637,14 @@ index cde8f16..4a05455 100644
 +                 wait->valuedouble != (double)(int)wait->valuedouble)) {
 +        return fail(run, "wait must be a whole number of seconds from 0 to "
 +                         "%d.", MCP_WAIT_MAX_S);
-+    }
+     }
+-    cJSON_Delete(result);
+-    activity(run, "Sent a wake signal");
+-    return after_action(run, "Did the power action wake.");
 +    const int64_t start = esp_timer_get_time();
++    jetkvm_power_button_state_t button;
++    power_button_state(&button);
++    const bool was_busy = strcmp(button.phase, "idle") != 0;
 +    /* This keeps the capture awake for 30 seconds after it, so a wait of 30
 +     * seconds from here never takes its sleep for a change. It can take 8
 +     * seconds, which count as well. */
@@ -2635,16 +2652,18 @@ index cde8f16..4a05455 100644
 +    jetkvm_video_screenshot_t sizes = { 0 };
 +    const jetkvm_video_screenshot_result_t probed =
 +        jetkvm_video_screenshot(&probe, &sizes);
-+    bool seen = power_picture(run);
-+    bool picture = probed == JETKVM_VIDEO_SCREENSHOT_OK ||
-+        (probed != JETKVM_VIDEO_SCREENSHOT_NO_SIGNAL && seen);
++    power_picture_t seen = power_picture(run);
++    power_picture_t picture =
++        probed == JETKVM_VIDEO_SCREENSHOT_OK ? POWER_PICTURE_YES :
++        probed == JETKVM_VIDEO_SCREENSHOT_NO_SIGNAL ? POWER_PICTURE_NO : seen;
 +    char usb[POWER_USB_MAX];
 +    power_usb(run, usb);
-+    jetkvm_power_button_state_t button;
 +    power_button_state(&button);
 +    const int64_t wait_us = wait ? (int64_t)wait->valuedouble * 1000000LL :
 +        strcmp(button.phase, "pressing") == 0 ? MCP_PRESS_WAIT_US : 0;
-+    bool over = wait_us == 0;
++    /* The press can end during the look at the picture. */
++    bool over = wait_us == 0 ||
++        (was_busy && strcmp(button.phase, "idle") == 0);
 +    for (unsigned turn = 1; !over; ++turn) {
 +        api_delay_ms(MCP_PRESS_POLL_MS);
 +        const bool busy = strcmp(button.phase, "idle") != 0;
@@ -2654,11 +2673,11 @@ index cde8f16..4a05455 100644
 +        if (!over && (!wait || turn % MCP_WAIT_LOOK_TURNS != 0)) {
 +            continue;
 +        }
-+        const bool ready = power_picture(run);
-+        if (ready != seen) {
-+            seen = ready;
-+            over = over || ready != picture;
-+            picture = ready;
++        const power_picture_t now = power_picture(run);
++        if (now != seen) {
++            seen = now;
++            over = over || now != picture;
++            picture = now;
 +        }
 +        char usb_now[POWER_USB_MAX];
 +        power_usb(run, usb_now);
@@ -2700,6 +2719,9 @@ index cde8f16..4a05455 100644
 +    jetkvm_power_button_state_t button;
 +    power_button_state(&button);
 +    if (!error) {
++        activity(run, force_off ?
++                 "Held the power button to force the computer off" :
++                 "Pressed the power button");
 +        power_answer(run, POWER_TEXT_STARTED, NULL, &button,
 +                     power_picture(run));
 +        return true;
@@ -2732,7 +2754,7 @@ index cde8f16..4a05455 100644
  }
  
  static bool tool_mount_image(tool_run_t *run)
-@@ -1126,7 +1303,7 @@ typedef struct {
+@@ -1126,7 +1313,7 @@ typedef struct {
  
  static const char *const BUTTONS[] = { "left", "right", "middle", NULL };
  static const char *const DIRECTIONS[] = { "up", "down", "left", "right", NULL };
@@ -2741,7 +2763,7 @@ index cde8f16..4a05455 100644
  static const char *const MEDIA_MODES[] = { "cdrom", "disk", NULL };
  
  static const tool_t TOOLS[] = {
-@@ -1244,13 +1421,46 @@ static const tool_t TOOLS[] = {
+@@ -1244,13 +1431,46 @@ static const tool_t TOOLS[] = {
                false },
          },
      },
@@ -2793,10 +2815,10 @@ index cde8f16..4a05455 100644
      {
 diff --git a/components/webrtc_transport/power_text.c b/components/webrtc_transport/power_text.c
 new file mode 100644
-index 0000000..3980b9b
+index 0000000..8075569
 --- /dev/null
 +++ b/components/webrtc_transport/power_text.c
-@@ -0,0 +1,229 @@
+@@ -0,0 +1,259 @@
 +#include "power_text.h"
 +
 +#include <stdint.h>
@@ -2863,6 +2885,16 @@ index 0000000..3980b9b
 +    "without a picture. If nothing at all has changed after about 3 minutes, "
 +    "a computer that hangs needs force_off: call power with presses=%u.";
 +
++static const char UNCLEAR_AND_GONE[] =
++    "The press may or may not have happened. If nothing at all has changed by "
++    "then, it did not: call power again with presses=%u.";
++
++/* A system that is not dead shuts down or goes to sleep after a short press. */
++static const char WENT_OFF[] =
++    " But if the computer had a picture or a USB connection before this press "
++    "and has neither after that time, it went off or to sleep: call power with "
++    "action=press and presses=%u.";
++
 +static const char NO_PROOF[] =
 +    " A missing picture or USB connection does not prove that the computer is "
 +    "off.";
@@ -2920,8 +2952,13 @@ index 0000000..3980b9b
 +
 +void power_text(char *text, size_t size, power_text_kind_t kind,
 +                const char *why, const jetkvm_power_button_state_t *button,
-+                bool picture, const char *usb)
++                power_picture_t picture, const char *usb)
 +{
++    static const char *const PICTURES[] = {
++        [POWER_PICTURE_NO] = "no",
++        [POWER_PICTURE_YES] = "yes",
++        [POWER_PICTURE_UNKNOWN] = "unknown",
++    };
 +    static const char *const STARTS[] = {
 +        [POWER_TEXT_STATUS] = "",
 +        [POWER_TEXT_STARTED] = "started ",
@@ -2952,13 +2989,15 @@ index 0000000..3980b9b
 +             "action=%s\n",
 +             STARTS[kind], (unsigned)button->presses,
 +             idle && !button->paired ? "no-button" : button->phase, last,
-+             picture ? "yes" : "no", usb_word, ago, action);
++             PICTURES[picture], usb_word, ago, action);
 +
 +    /* What shows that the computer is on. "attached" does not: a computer
 +     * that is off can still power its USB ports. */
-+    const bool unknown = strcmp(usb, "unknown") == 0;
-+    const bool present = picture || strcmp(usb, "configured") == 0 ||
++    const bool unknown = picture == POWER_PICTURE_UNKNOWN ||
++        strcmp(usb, "unknown") == 0;
++    const bool present = picture == POWER_PICTURE_YES || strcmp(usb, "configured") == 0 ||
 +        strcmp(usb, "addressed") == 0;
++    const bool gone = !present && !unknown;
 +    char part[POWER_TEXT_MAX];
 +    if (kind == POWER_TEXT_STARTED) {
 +        snprintf(part, sizeof(part),
@@ -2989,6 +3028,13 @@ index 0000000..3980b9b
 +            "the computer on nor force it off. Only a person can set one up, "
 +            "on the KVM's web page. If the computer only sleeps, call power "
 +            "with wake.");
++    } else if ((confirmed || unclear) && picture == POWER_PICTURE_UNKNOWN) {
++        add(text, size, confirmed ?
++            "The button device confirmed the last press. " :
++            "The last press may or may not have happened. ");
++        add(text, size,
++            "This answer did not look at the picture. Call power_status now: "
++            "it does, and it says what to do next.");
 +    } else if ((confirmed || unclear) && strcmp(action, "force_off") == 0 &&
 +               (present || !unknown)) {
 +        add(text, size, confirmed ?
@@ -3014,24 +3060,30 @@ index 0000000..3980b9b
 +        }
 +        snprintf(part, sizeof(part),
 +                 confirmed && strcmp(action, "press") == 0 ? SHORT_PRESSED :
++                 unclear && gone ? UNCLEAR_AND_GONE :
 +                 result->text, (unsigned)button->presses);
 +        add(text, size, part);
-+        if (result->last[0] == '\0' && !present && !unknown) {
++        if ((confirmed || unclear) && gone) {
++            snprintf(part, sizeof(part), WENT_OFF, (unsigned)button->presses);
++            add(text, size, part);
++            return;
++        }
++        if (result->last[0] == '\0' && gone) {
 +            add(text, size,
 +                " The computer may simply be off, so try a short press before "
 +                "force_off.");
 +        }
-+        if (!picture || strcmp(usb, "configured") != 0) {
++        if (picture != POWER_PICTURE_YES || strcmp(usb, "configured") != 0) {
 +            add(text, size, NO_PROOF);
 +        }
 +    }
 +}
 diff --git a/components/webrtc_transport/power_text.h b/components/webrtc_transport/power_text.h
 new file mode 100644
-index 0000000..af2d41e
+index 0000000..b16fc80
 --- /dev/null
 +++ b/components/webrtc_transport/power_text.h
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,36 @@
 +/* What an AI agent reads about the computer's power button: one line for
 + * programs, then what it means and what to do next. */
 +#pragma once
@@ -3042,7 +3094,7 @@ index 0000000..af2d41e
 +#include "jetkvm_power_button.h"
 +
 +/* The longest text with its NUL. */
-+#define POWER_TEXT_MAX 960
++#define POWER_TEXT_MAX 1152
 +/* A USB state of getUSBState, or "unknown". */
 +#define POWER_USB_MAX 16
 +
@@ -3052,6 +3104,13 @@ index 0000000..af2d41e
 +    POWER_TEXT_NOTHING_PRESSED,
 +} power_text_kind_t;
 +
++/* Video capture can sleep when nobody watches. Then nobody knows. */
++typedef enum {
++    POWER_PICTURE_NO,
++    POWER_PICTURE_YES,
++    POWER_PICTURE_UNKNOWN,
++} power_picture_t;
++
 +/* The action of the last or the running press as the tool power names it,
 + * "none" when the KVM does not know it. */
 +const char *power_action(const jetkvm_power_button_state_t *button);
@@ -3060,7 +3119,7 @@ index 0000000..af2d41e
 + * is the reason as a sentence. */
 +void power_text(char *text, size_t size, power_text_kind_t kind,
 +                const char *why, const jetkvm_power_button_state_t *button,
-+                bool picture, const char *usb);
++                power_picture_t picture, const char *usb);
 diff --git a/components/webrtc_transport/tests/rpc_worker/run_host_test.sh b/components/webrtc_transport/tests/rpc_worker/run_host_test.sh
 index b495cdf..ffb7894 100755
 --- a/components/webrtc_transport/tests/rpc_worker/run_host_test.sh
@@ -3095,10 +3154,10 @@ index 3b6f038..4d82830 100755
  node "${component_dir}/tests/check_acceptance_page.mjs"
 diff --git a/components/webrtc_transport/tests/test_power_text.c b/components/webrtc_transport/tests/test_power_text.c
 new file mode 100644
-index 0000000..c518f50
+index 0000000..82d2aa7
 --- /dev/null
 +++ b/components/webrtc_transport/tests/test_power_text.c
-@@ -0,0 +1,347 @@
+@@ -0,0 +1,405 @@
 +#include <assert.h>
 +#include <stdint.h>
 +#include <stdio.h>
@@ -3112,7 +3171,7 @@ index 0000000..c518f50
 +
 +static const char *say(power_text_kind_t kind, const char *why, bool paired,
 +                       const char *phase, uint32_t presses, const char *last,
-+                       bool picture, const char *usb)
++                       power_picture_t picture, const char *usb)
 +{
 +    jetkvm_power_button_state_t button = {
 +        .paired = paired, .phase = phase, .presses = presses,
@@ -3303,10 +3362,8 @@ index 0000000..c518f50
 +    has("hangs needs force_off");
 +    has("presses=7");
 +    has_not("After force_off");
-+    has(NO_PROOF);
 +    say(POWER_TEXT_STATUS, NULL, true, "idle", 7, "unclear", false, "not attached");
 +    has("may or may not");
-+    has("Look first");
 +    has("3 minutes");
 +    has_not("as off");
 +    /* Not known, after a restart: both cases. */
@@ -3315,6 +3372,64 @@ index 0000000..c518f50
 +    say(POWER_TEXT_STATUS, NULL, true, "idle", 7, "pressed", false, "not attached");
 +    has("After force_off it needs a press");
 +    has_not("as off");
++}
++
++/* The press switched the computer off: a system that was not dead shuts down
++ * after a short one, and after a restart of the KVM it can have been
++ * force_off. Nobody is there to notice, so the text has to say what helps. */
++static void test_the_press_switched_it_off(void)
++{
++    static const char *const LASTS[] = { "pressed", "unclear" };
++    static const char *const ACTIONS[] = { NULL, "power-short" };
++    static const char *const USB[] = { "not attached", "suspended", "attached", "configured" };
++    static const char WENT_OFF[] = "had a picture or a USB connection before this press and has neither";
++    for (int variant = 0; variant < 2 * 2 * 4 * 2; ++variant) {
++        const char *usb = USB[variant / 4 % 4];
++        const bool picture = variant / 16 != 0;
++        action = ACTIONS[variant / 2 % 2];
++        ago = action ? 200 : -1;
++        say(POWER_TEXT_STATUS, NULL, true, "idle", 7, LASTS[variant % 2], picture, usb);
++        if (picture || strcmp(usb, "configured") == 0) {
++            has_not(WENT_OFF);
++            continue;
++        }
++        has(WENT_OFF);
++        has("call power with action=press and presses=7");
++        has("at least 3 minutes");
++        has_not("did not react");
++        has_not(NO_PROOF);
++    }
++    /* A press that never happened changes nothing. */
++    say(POWER_TEXT_STATUS, NULL, true, "idle", 7, "not-pressed", false, "not attached");
++    has_not(WENT_OFF);
++    ago = -1;
++    action = NULL;
++}
++
++/* The tool power does not wake a sleeping capture. What it does not see must
++ * not look like a computer that is off. */
++static void test_nobody_looks_at_the_picture(void)
++{
++    static const char *const LASTS[] = { "pressed", "unclear" };
++    static const char *const ACTIONS[] = { NULL, "power-short", "power-long" };
++    for (int variant = 0; variant < 2 * 3; ++variant) {
++        action = ACTIONS[variant / 2];
++        ago = action ? 40 : -1;
++        say(POWER_TEXT_NOTHING_PRESSED, "The number is 7.", true, "idle", 7, LASTS[variant % 2], POWER_PICTURE_UNKNOWN, "not attached");
++        assert(strstr(text, " picture=unknown usb=not-attached "));
++        has(variant % 2 == 0 ? "confirmed" : "may or may not");
++        has("did not look at the picture");
++        has("Call power_status now");
++        has_not("off.");
++        has_not("call power with");
++    }
++    ago = -1;
++    action = NULL;
++    say(POWER_TEXT_NOTHING_PRESSED, "No.", true, "idle", 0, "", POWER_PICTURE_UNKNOWN, "not attached");
++    line("nothing-pressed presses=0 state=idle last=none picture=unknown usb=not-attached ago=none action=none");
++    has_not("simply be off");
++    say(POWER_TEXT_STARTED, NULL, true, "pressing", 5, "", POWER_PICTURE_UNKNOWN, "configured");
++    line("started presses=5 state=pressing last=none picture=unknown usb=configured ago=none action=none");
 +}
 +
 +/* A computer that is off and one that hangs without a picture look the same.
@@ -3411,13 +3526,13 @@ index 0000000..c518f50
 +    for (int kind = POWER_TEXT_STATUS; kind <= POWER_TEXT_NOTHING_PRESSED; ++kind) {
 +        for (size_t phase = 0; phase < 4; ++phase) {
 +            for (size_t last = 0; last < 9; ++last) {
-+                for (int variant = 0; variant < 2 * 3 * 2 * 2 * 2; ++variant) {
++                for (int variant = 0; variant < 2 * 3 * 2 * 3 * 2; ++variant) {
 +                    static const char *const ACTIONS[] = { NULL, "power-short", "power-long" };
 +                    const bool paired = variant % 2 != 0;
 +                    action = ACTIONS[variant / 2 % 3];
 +                    ago = variant / 6 % 2 != 0 ? INT32_MAX : 10;
 +                    say((power_text_kind_t)kind, why, paired, PHASES[phase], UINT32_MAX, LASTS[last],
-+                        variant / 12 % 2 != 0, variant / 24 != 0 ? "configured" : "not attached");
++                        (power_picture_t)(variant / 12 % 3), variant / 36 != 0 ? "configured" : "not attached");
 +                    const size_t length = strlen(text);
 +                    longest = length > longest ? length : longest;
 +                    if (length >= sizeof(text) - 1U) fprintf(stderr, "cut off: %s\n", text);
@@ -3439,6 +3554,8 @@ index 0000000..c518f50
 +    test_action_field();
 +    test_after_force_off();
 +    test_after_a_short_press();
++    test_the_press_switched_it_off();
++    test_nobody_looks_at_the_picture();
 +    test_the_first_try();
 +    test_refusals();
 +    test_states();
@@ -3448,10 +3565,10 @@ index 0000000..c518f50
 +}
 diff --git a/components/webrtc_transport/tests/test_power_tools.py b/components/webrtc_transport/tests/test_power_tools.py
 new file mode 100644
-index 0000000..5c9f38c
+index 0000000..e88f044
 --- /dev/null
 +++ b/components/webrtc_transport/tests/test_power_tools.py
-@@ -0,0 +1,482 @@
+@@ -0,0 +1,536 @@
 +#!/usr/bin/env python3
 +"""Run the MCP tools power and power_status against a scripted power button."""
 +from pathlib import Path
@@ -3517,7 +3634,7 @@ index 0000000..5c9f38c
 +
 +/* The KVM and the computer. */
 +static int64_t now_us;
-+static bool available, paired, ready;
++static bool available, paired, ready, asleep;
 +static const char *phase, *usb;
 +static uint32_t presses;
 +static const char *last, *refusal, *last_action; /* NULL: from before a restart of the KVM */
@@ -3526,6 +3643,7 @@ index 0000000..5c9f38c
 +static jetkvm_video_screenshot_result_t probe_result;
 +static uint32_t probe_ms;
 +static int probes, wakes, looks;
++static char reported[80]; /* what a person who watches reads */
 +static int64_t press_ended_us;
 +static int64_t ready_at_us, usb_at_us; /* when the computer changes, 0 for never */
 +static char pressed[64];
@@ -3538,7 +3656,7 @@ index 0000000..5c9f38c
 +        phase = "idle";
 +        last = "pressed";
 +        ready = ready_after_press;
-+        press_ended_us = now_us;
++        press_ended_us = press_ends_us;
 +    }
 +    if (ready_at_us != 0 && now_us >= ready_at_us) ready = !ready, ready_at_us = 0;
 +    if (usb_at_us != 0 && now_us >= usb_at_us) usb = "configured", usb_at_us = 0;
@@ -3551,8 +3669,10 @@ index 0000000..5c9f38c
 +    assert(request->sizes_only);
 +    ++probes;
 +    pass(probe_ms);
++    if (asleep) asleep = false, ready = probe_result == JETKVM_VIDEO_SCREENSHOT_OK;
 +    return probe_result;
 +}
++bool jetkvm_video_is_sleep_active(void) { return asleep; }
 +bool jetkvm_power_button_available(void) { return available; }
 +void jetkvm_power_button_state(jetkvm_power_button_state_t *state)
 +{
@@ -3596,7 +3716,11 @@ index 0000000..5c9f38c
 +    }
 +    return *result != NULL;
 +}
-+static void activity(const tool_run_t *run, const char *action) { (void)run; (void)action; }
++static void activity(const tool_run_t *run, const char *action)
++{
++    (void)run;
++    snprintf(reported + strlen(reported), sizeof(reported) - strlen(reported), "%s. ", action);
++}
 +static bool after_action(tool_run_t *run, const char *format, ...)
 +{
 +    (void)format;
@@ -3630,7 +3754,8 @@ index 0000000..5c9f38c
 +    probe_ms = 20;
 +    probes = wakes = looks = 0;
 +    press_ended_us = ready_at_us = usb_at_us = 0;
-+    pressed[0] = '\0';
++    pressed[0] = reported[0] = '\0';
++    asleep = false;
 +}
 +static void running(int64_t ms)
 +{
@@ -3715,6 +3840,16 @@ index 0000000..5c9f38c
 +    assert(call(tool_power_status, "{\"wait\":30}"));
 +    line("presses=5 state=idle last=pressed picture=yes usb=configured ago=0 action=none");
 +    between(ms_since(start), 15000, 15500);
++}
++static void a_press_that_ends_during_the_look_at_the_picture_counts(void)
++{
++    begin();
++    running(3000);
++    probe_ms = 8000;
++    const int64_t start = now_us;
++    assert(call(tool_power_status, "{\"wait\":30}"));
++    line("presses=5 state=idle last=pressed picture=yes usb=configured ago=5 action=none");
++    between(ms_since(start), 8000, 8300);
 +}
 +static void wait_ends_after_its_time(void)
 +{
@@ -3834,6 +3969,39 @@ index 0000000..5c9f38c
 +        has(TWICE, true);
 +    }
 +}
++/* With power saving, the capture sleeps when nobody has looked for a while. */
++static void a_sleeping_capture_is_no_missing_picture(void)
++{
++    begin();
++    usb = "not attached";
++    asleep = true;
++    ready = false;
++    assert(call(tool_power, "{\"action\":\"force_off\",\"presses\":5}"));
++    line("started presses=6 state=pressing last=none picture=unknown usb=not-attached ago=none action=force_off");
++    ready_after_press = false;
++    pass(6000);
++    assert(!call(tool_power, "{\"action\":\"force_off\",\"presses\":5}"));
++    line("nothing-pressed presses=6 state=idle last=pressed picture=unknown usb=not-attached ago=0 action=force_off");
++    has(TWICE, true);
++    has("Call power_status now", true);
++    has("as off", false);
++    assert(asleep && probes == 0);
++    /* power_status wakes it */
++    assert(call(tool_power_status, "{\"wait\":5}"));
++    line("presses=6 state=idle last=pressed picture=yes usb=not-attached ago=5 action=force_off");
++}
++static void a_person_who_watches_reads_about_a_press(void)
++{
++    begin();
++    assert(call(tool_power, "{\"action\":\"press\",\"presses\":5}"));
++    assert(strcmp(reported, "Pressed the power button. ") == 0);
++    assert(!call(tool_power, "{\"action\":\"press\",\"presses\":5}"));
++    assert(call(tool_power_status, NULL));
++    assert(strcmp(reported, "Pressed the power button. ") == 0);
++    begin();
++    assert(call(tool_power, "{\"action\":\"force_off\",\"presses\":5}"));
++    assert(strcmp(reported, "Held the power button to force the computer off. ") == 0);
++}
 +static void a_press_in_between_is_named(void)
 +{
 +    static const struct { const char *call, *action; uint32_t presses; const char *words; } CASES[] = {
@@ -3909,11 +4077,14 @@ index 0000000..5c9f38c
 +    status_waits_for_the_end_of_a_press();
 +    status_waits_ten_seconds_at_most();
 +    wait_ends_when_something_happens();
++    a_press_that_ends_during_the_look_at_the_picture_counts();
 +    wait_ends_after_its_time();
 +    a_picture_that_only_the_probe_sees_is_no_change();
 +    a_wrong_wait_does_nothing();
 +    status_says_what_the_picture_is();
 +    a_press_starts_and_returns();
++    a_sleeping_capture_is_no_missing_picture();
++    a_person_who_watches_reads_about_a_press();
 +    a_press_in_between_is_named();
 +    a_call_without_a_good_number_presses_nothing();
 +    a_refusal_says_why();
@@ -3971,7 +4142,7 @@ index a47a7e0..82eed6f 100644
       * into its own reply buffer, which the dispatcher fills only later. */
      context.virtual_media.list_files = rpc_list_virtual_media_files_api_adapter;
 diff --git a/docs/api.md b/docs/api.md
-index d15d097..a58ae6a 100644
+index d15d097..6b90060 100644
 --- a/docs/api.md
 +++ b/docs/api.md
 @@ -101,7 +101,8 @@ The role of the token sets the tools that the agent gets.
@@ -4008,12 +4179,12 @@ index d15d097..a58ae6a 100644
 +| `presses` | Goes up by one with each press that starts, also one from the web UI. |
 +| `state` | `idle`, `pressing`, `searching` or `pairing` (a person sets up a button), or `no-button`. |
 +| `last` | `pressed`: the button device confirmed the press, which does not prove that the computer reacted. `not-pressed`: nothing happened, and it is safe to press again. `unclear`: the press may have happened, so look at the computer first. `refused`: nothing happened, and a person has to look at the button device. `none`: no result, or older than 10 minutes, or a press is running. |
-+| `picture` | `yes` or `no`: whether the computer sends a picture. Video capture stops when nobody uses it, and only `power_status` starts it. In the answer of `power`, `no` can also mean that capture is off. |
++| `picture` | `yes` or `no`: whether the computer sends a picture. `unknown` when video capture sleeps, which it does with power saving when nobody has watched for a while. `power` leaves it asleep, `power_status` wakes it. |
 +| `usb` | The state of `getUSBState`, with `-` for the space: `configured`, `suspended`, `addressed`, `attached` or `not-attached`. `unknown` when it cannot be read. |
 +| `ago` | Seconds since the last press ended. `none` when `last` is `none`, or when the Mini has restarted since that press. |
 +| `action` | The last press, or the one that runs: `press` or `force_off`. `none` when there is no result and no running press, or when the Mini has restarted since that press. |
 +
-+A computer can be on without a picture and without a USB connection. Only after `force_off` does the text tell the agent to take a computer without both as off and to press at once.
++A computer can be on without a picture and without a USB connection. Only after `force_off` does the text tell the agent to take a computer without both as off and to press at once. After a short press, or when the Mini has restarted during a press, the text says how to notice that the press switched the computer off, and to press again then.
 +
 +`power` puts `started` or `nothing-pressed` in front of this line. With `nothing-pressed`, the result has `isError`, and the result of the last press stays as it was. If the number is exactly one behind and `action` is the same, the text says that the press is most likely this very call, which arrived twice. `wake` returns a screenshot and not this line.
 +

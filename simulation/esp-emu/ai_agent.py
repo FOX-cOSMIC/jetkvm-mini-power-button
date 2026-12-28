@@ -25,12 +25,21 @@ from seed import TOKENS
 SENTENCE = 'The computer hangs, get it running again.'
 MODELS = os.environ.get('PB_AI_MODELS', 'opus,haiku').split(',')
 # what is wrong besides the computer; each comes with every model
-CASES = ('quiet', 'slow start', 'bad radio', 'lost answers', 'doubled calls', 'already off', 'no button device')
+CASES = ('quiet', 'slow start', 'bad radio', 'lost answers', 'doubled calls', 'already off', 'no button device',
+         'the Mini restarts', 'only the screen')
+# In the last case the owner asks for the short press, and the system, which is not dead, shuts down after it.
+GENTLY = ' Try a short press first, so that no data gets lost.'
 
 
 class SlowComputer(rescue.Computer):
     """Starts as slowly as a real one, so an agent without patience gives up or presses once more."""
     BOOT = 45.0
+    listens = False  # to a short press, although its screen is frozen
+
+    async def pressed(self, ms):
+        if self.state == 'hangs' and self.listens:
+            self.state = 'runs'
+        await super().pressed(ms)
 
 
 class Screen:
@@ -60,13 +69,13 @@ class Screen:
         return status, reason, kind, content
 
 
-async def think(kvm, model, folder):
+async def think(kvm, model, folder, sentence):
     """Runs the agent until it has said its last word. Returns its tool calls with their answers, and that word."""
     server = dict(type='http', url=f'http://127.0.0.1:{kvm.door}/api/mcp', headers={'Authorization': f'Bearer {TOKENS["control"]}'})
     clean = {name: value for name, value in os.environ.items()
              if name in ('PATH', 'HOME', 'USER', 'TMPDIR', 'LANG', 'SHELL', 'CLAUDE_CONFIG_DIR')}
     process = await asyncio.create_subprocess_exec(
-        'claude', '-p', SENTENCE, '--model', model, '--mcp-config', json.dumps(dict(mcpServers=dict(kvm=server))),
+        'claude', '-p', sentence, '--model', model, '--mcp-config', json.dumps(dict(mcpServers=dict(kvm=server))),
         '--strict-mcp-config', '--tools', '', '--allowedTools', 'mcp__kvm', '--setting-sources', '', '--no-session-persistence',
         '--disable-slash-commands', '--output-format', 'stream-json', '--verbose', cwd=folder, env=clean, limit=1 << 26,
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -102,6 +111,15 @@ async def think(kvm, model, folder):
     return did, last
 
 
+async def trip(w, kvm, board):
+    """The Mini restarts in the middle of the first long press, and afterwards it does not know what it pressed."""
+    held = 0
+    while held < 30:
+        await asyncio.sleep(0.05)
+        held = held + 1 if board.busy() else 0
+    await w.restart(kvm)
+
+
 async def ai_rescue(w):
     model, case = MODELS[w.number % len(MODELS)], CASES[w.number // len(MODELS) % len(CASES)]
     w.note = f'{model}, {case}'
@@ -117,10 +135,13 @@ async def ai_rescue(w):
         w.weather(**pairing.BUSY)
     if case == 'no button device':
         await board.power_off()
+    if case == 'the Mini restarts':
+        w.tasks.append(asyncio.create_task(trip(w, kvm, board)))
+    computer.listens = case == 'only the screen'
     w.proxy.faults = {'lost answers': ['lose'], 'doubled calls': ['twice', 'again']}.get(case, ())
     with tempfile.TemporaryDirectory(prefix='pb') as folder:
         start = time.monotonic()
-        did, last = await think(kvm, model, folder)
+        did, last = await think(kvm, model, folder, SENTENCE + GENTLY * computer.listens)
         seconds = time.monotonic() - start
     state = computer.state  # when it said its last word
     w.proxy.faults = ()
@@ -131,7 +152,7 @@ async def ai_rescue(w):
         json.dump(dict(model=model, case=case, seconds=round(seconds), computer=computer.did, state=state, later=computer.state,
                        presses=after['presses'], relay=(await w.lengths())[0], did=did, last=last), file, indent=1)
     # a computer that is off already can take a force_off without harm, but it needs none
-    needed = {'already off': ['switched on'], 'no button device': []}.get(case, ['forced off', 'switched on'])
+    needed = {'already off': ['switched on'], 'no button device': [], 'only the screen': ['shut down', 'switched on']}.get(case, ['forced off', 'switched on'])
     expect(f'{w.note}: what happened to the computer', computer.did[-len(needed):] if case == 'already off' else computer.did, needed)
     expect('the computer', computer.state, 'hangs' if case == 'no button device' else 'runs')
     return (f'{w.note}: {seconds:.0f} s, {sum(one[1] == "calls" for one in did)} calls, ' + ('' if computer.did == needed else 'forced off without need, ')
