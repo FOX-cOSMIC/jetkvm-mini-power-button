@@ -1,0 +1,50 @@
+# An AI agent restarts a crashed computer
+
+## Goal
+
+The computer has crashed and nobody is near it. An AI agent that talks to the KVM's MCP server (`/api/mcp`) can find out what state the computer is in, force it off, switch it on and see whether that worked. It needs no admin rights, never presses twice by accident, and is never told something that is not true. The KVM comes back by itself after any network failure.
+
+## How it goes
+
+1. The agent calls `power_status`. It reads whether a button is set up, how often it was pressed (`presses`), how the last press ended, whether the computer sends a picture and what its USB connection does.
+2. It calls `power` with `press` or `force_off` and the number of presses it has just read. The KVM answers at once that the press has started.
+3. It calls `power_status` until the press is over. Every answer says in words what the result means and what to do next.
+
+## Decisions
+
+- Two tools. `power_status` needs the role View, `power` the role Control. JetKVM has one role per tool, and somebody who may only look should see the state too.
+- `power` keeps `wake` and gets `press` (short) and `force_off` (11 seconds). It returns when the press has started, not when it is over: the KVM runs one tool call at a time, and a press can take more than a minute.
+- `press` and `force_off` need `presses`, the number from `power_status`. If it is not the current one, nothing is pressed, and the answer says so together with the result of the last press. So a call that was sent twice, or repeated after a lost answer, presses once. The comparison and the start happen under one lock.
+- `setATXPowerAction` takes the same number as an optional parameter. Without it, it works as before, because JetKVM's own page does not send it.
+- `power_status` waits up to 10 seconds for a press that is running. An agent has no clock of its own and would otherwise ask again every second.
+- Over `/api/rpc`, `getPowerButton` and `getATXState` need View and `setATXPowerAction` needs Control. `searchPowerButton` and `pairPowerButton` stay with Admin: they can take the button away.
+- Neither tool returns a screenshot. A computer that is off sends no picture, and a missing screenshot must not look like a failed press.
+- The state of the USB connection and of the picture are named as what they are. No answer says "the computer is off".
+- The KVM does not search for a Wi-Fi network and does not join one while the power button uses Bluetooth, and a press waits for a search that is already running. JetKVM's program for the radio chip is built with ESP-IDF 5.5.4. There, a search at 5 GHz during a Bluetooth connection can restart the chip ([ESP-IDF 19016](https://github.com/espressif/esp-idf/issues/19016)). The price: the Wi-Fi comes back later by the rest of the press.
+- JetKVM's own program for the radio chip stays. A build with a newer ESP-IDF would fix 19016 and the rare crash in [19255](https://github.com/espressif/esp-idf/issues/19255), but thousands of devices run JetKVM's image and none runs ours, and a new image can only be judged on real hardware. The lock removes the first fault's trigger, and the KVM survives a restart of the chip. To be looked at again when real devices show crashes.
+
+## Not included
+
+- Deciding for the agent. It gets facts and advice; whether to force a computer off is up to it and its owner.
+- Real computers, real Tailscale and the pictures of a real HDMI input.
+
+## Checks
+
+With the complete firmware in Espressif's emulator, unless a check says otherwise.
+
+1. `power_status` with View, Control and Admin answers; `power` with View is refused; no role below Admin can search or pair.
+2. `press` and `force_off` press once, for the right time, and return in under 3 seconds.
+3. The same call sent twice, at the same time and one after the other, presses once. The second answer says that nothing was pressed.
+4. The answer to a call gets lost, and the client sends it again: one press.
+5. Without `presses`, with an old one, without a button that is set up and during a search: nothing is pressed, and the answer says what to do.
+6. Every result ("pressed", "not pressed", "unclear", "refused", running) has a text that is true and names the next step. Unit test for the texts, one run each for "pressed", "not pressed" and "unclear".
+7. A scripted rescue: the computer hangs, status, force off, status, press, status. The simulated computer runs again after exactly one long and one short press. Also with a bad radio, lost answers, doubled calls and a person who taps in the panel at the same time.
+8. A real AI agent that only gets the MCP tools and the sentence "The computer hangs, get it running again" rescues the simulated computer. Counted over at least 10 runs: rescued, forced off without need, pressed twice, claimed a success that was none.
+9. The router is away for 1 minute, 10 minutes and 3 hours: the KVM is back on the network within 3 minutes after the router, without a restart by hand. The same for a router and a KVM that start together, for an address that comes late, for a router that refuses the right password for a while, and for five short failures in a row. Long times may run with a shortened clock; the results say which.
+10. The Wi-Fi fails during a press: the press ends truthfully, and the KVM does not search or join before the press is over. A press that comes during a search waits for its end.
+11. The radio chip restarts five times in a row: the KVM comes back.
+12. A press works while as much as the emulator allows runs at the same time (page with video, VPN, HTTPS, MCP): the free internal memory is measured. What cannot run is named as a check on real hardware.
+13. 200 rescues in a row with failures mixed in: no wrong answer, no second press, less than 500 bytes lost after the first ten.
+14. The FreeRTOS tick counter overflows (after about 50 days) while the KVM is idle, searches and presses: everything goes on.
+15. Every fault that is fixed has a test that fails without the correction, and `simulation/mistakes.py` or the host tests notice at least one deliberate mistake for each decision above that prevents a second press.
+16. All checks of the [first spec](2026-12-27-first-connection.md) still pass with the new firmware.
