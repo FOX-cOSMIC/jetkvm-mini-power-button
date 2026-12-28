@@ -1,6 +1,6 @@
 # Power button for the JetKVM Mini W
 
-Lets a [JetKVM Mini W](https://github.com/jetkvm/mini) press the power button of the computer it is attached to, over Bluetooth: a short press to switch it on, or 11 seconds to force it off. A small relay board on the mainboard's power pins does the pressing, or a SwitchBot Bot stuck next to the button.
+Lets a [JetKVM Mini W](https://github.com/jetkvm/mini) press the power button of the computer it is attached to, over Bluetooth: a short press to switch it on, or 11 seconds to force it off. A small relay board on the mainboard's power pins does the pressing, or a SwitchBot Bot stuck next to the button. A person does it in the KVM's web page, an [AI agent](#let-an-ai-agent-restart-the-computer) through its MCP server.
 
 > [!WARNING]
 > **Nothing here has run on real hardware yet.** Everything was tested in simulations only, some of them with the complete firmware in Espressif's emulator. Measure the relay with a multimeter before you connect a mainboard, and read [Check first on real hardware](#check-first-on-real-hardware).
@@ -35,6 +35,18 @@ One KVM presses one button.
 "Paired" means that both sides have stored it. There is nothing to repeat after a power cut. Only a factory reset of the KVM deletes the pairing; a relay board then needs somebody at its button again. The KVM connects anew for every press and is not connected in between.
 
 A SwitchBot Bot in reach can be paired by any KVM, and its address is the only thing that tells two of them apart. So pair and try one after the other.
+
+## Let an AI agent restart the computer
+
+JetKVM's firmware has an MCP server for AI agents: screenshots, keyboard, mouse, disk images. With this project, an agent can also use the power button, so it can bring back a computer that hangs while nobody is near it.
+
+1. In the KVM's page under **Settings > Agents and API**, allow access and create a token with the role **Control**. That is enough for pressing. Searching, pairing and settings need Admin.
+2. Give your agent the MCP server `http://<address of the KVM>/api/mcp` with the header `Authorization: Bearer <token>`. From outside your home, use the KVM's Tailscale or WireGuard address.
+3. Tell the agent beforehand whether it may force the computer off. That loses unsaved data, so some agents ask first, and then nothing happens until somebody answers.
+
+The agent has two tools for this. `power_status` says how the last press ended, how long ago that was, whether the computer sends a picture and what its USB connection does. With `wait` it answers as soon as something changes, because an agent has no clock of its own. `power` with `press` or `force_off` presses. It needs the number of presses that `power_status` gave, so a call that arrives twice presses once. Every answer says what it means and what to do next.
+
+The KVM does not decide for the agent. It names what it can see, and a missing picture or USB connection alone does not prove that a computer is off. Only when both are gone after `force_off`, it tells the agent to take the computer as off and to press. [JetKVM's API document](https://github.com/jetkvm/mini/blob/main/docs/api.md) describes the server; the patch adds the part about the power button.
 
 ## Build
 
@@ -72,7 +84,7 @@ A SwitchBot Bot knows no press numbers. Before every press, the KVM asks the Bot
 
 If the KVM itself restarts during a press, it reports "unclear" afterwards. A result it already had is still there after a restart. The panel shows a result for ten minutes, counted again after a restart.
 
-[The specification](docs/specs/2026-12-27-first-connection.md) has the decisions, the limits and the 32 checks.
+The specifications have the decisions, the limits and the checks: [the button](docs/specs/2026-12-27-first-connection.md) and [AI agents and the Wi-Fi](docs/specs/2026-12-28-agent-rescue.md).
 
 ## What was tested
 
@@ -108,12 +120,19 @@ In this order, each step before the next:
 3. The Bot on a loose switch: when it answers, 11 seconds with the link kept and with the link cut, 50 connections in a row.
 4. A real computer with somebody beside it: shut down, wait 10 minutes, switch on, force off. For a Bot, whether its force and position are right.
 5. 100 presses with video, at 2.4 GHz and at 5 GHz.
-6. Two weeks without touching it. The Unit Relay is made for 3 A, and a power button carries far less than 1 mA. Relay contacts can get unreliable at such small currents, so watch whether every click also reaches the computer. If you have more boards, build them in only after these two weeks.
+6. The Wi-Fi, at 2.4 GHz and at 5 GHz, several times each: switch the router off for some minutes, restart it, and switch it off in the middle of a press. The KVM must come back by itself every time, at the latest after about 6 minutes. Then search for networks in its settings while it is connected, and see whether the page still answers: in the emulator it often lost its connection over that.
+7. An AI agent with a real computer that really hangs, and somebody beside it. The emulator has no picture of a computer, so nobody has seen yet what `picture=yes` and a screenshot do while a computer hangs, starts or is off.
+8. Two weeks without touching it. The Unit Relay is made for 3 A, and a power button carries far less than 1 mA. Relay contacts can get unreliable at such small currents, so watch whether every click also reaches the computer. If you have more boards, build them in only after these two weeks.
 
 ## Good to know
 
 - The program of the relay board can only be changed with a USB cable, so somebody has to go there. Keep the image you flashed, and try every new version of the KVM's firmware with a board that has the same image before you put it on a KVM far away.
 - From outside your home, open the KVM's own page through a VPN: JetKVM's firmware brings Tailscale and WireGuard. The page of JetKVM's cloud comes from JetKVM and only knows their old power panel. A press should work from there as well, but it cannot set up the button and does not show the result. Nobody has tried it.
+- For a KVM far away, use a Wi-Fi that shows its name. With a hidden one, somebody reported that the Mini does not come back after a failure ([jetkvm/mini 228](https://github.com/jetkvm/mini/issues/228)).
+- If you reach the KVM through Tailscale, switch the key expiry off for it in Tailscale's admin console. By default, a device has to be signed in again after 180 days and is [no longer reachable](https://tailscale.com/docs/features/access-control/key-expiry) if nobody does that.
+- The KVM asks its router every 10 seconds whether it is still there. If a router that has answered before stays silent for 3 minutes, the KVM leaves the Wi-Fi and joins it again. JetKVM's own firmware waits for the radio chip to report the loss, which in the emulator sometimes never happened.
+- While the button uses Bluetooth, the KVM neither searches for a Wi-Fi nor joins one. So after a failure during a press, it comes back later by the rest of the press and 3 seconds. The reason is a fault in the radio chip's program ([ESP-IDF 19016](https://github.com/espressif/esp-idf/issues/19016)): it can restart when it searches at 5 GHz during a Bluetooth connection.
+- Scripts that call `setATXPowerAction` over `/api/rpc` have to send `presses`, the number from `getPowerButton`. Without it, the KVM does not press.
 - This firmware switches JetKVM's automatic updates off at every start. If you update by hand, you get JetKVM's firmware back and lose the power button.
 - With its default setting (TinyCrypt), ESP-IDF 6.0.2 calculates the shared key wrongly on the Mini's chip, and pairing fails. That is why `sdkconfig.wifi.defaults` has `CONFIG_BT_NIMBLE_CRYPTO_STACK_MBEDTLS=y`.
 - Five patches fix faults in other people's code that the tests ran into. Both builds put those for ESP-IDF 6.0.2 into your ESP-IDF folder.
