@@ -57,6 +57,7 @@ static pb_command_t s_command;
 static uint32_t s_presses;
 static bool s_once; /* the caller of this press may send its call again */
 static char s_last_press[16];
+static const char *s_action; /* of the last press, NULL: before this start of the KVM, so nobody knows which */
 static int64_t s_press_ended_us = -1; /* -1: before this start of the KVM, so nobody knows when */
 static const char *s_last_setup = "";
 static atomic_bool s_stop_search;
@@ -424,6 +425,7 @@ static const char *press(const char *action, const uint32_t *presses)
         error = start(PHASE_PRESSING, press_task); /* the task waits for the lock */
         if (error == NULL) {
             s_presses++;
+            s_action = is_long ? "power-long" : "power-short";
             s_last_press[0] = '\0';
             s_last_setup = "";
             s_found_count = 0;
@@ -448,6 +450,7 @@ void jetkvm_power_button_state(jetkvm_power_button_state_t *state)
     *state = (jetkvm_power_button_state_t){ .paired = s_configured, .phase = PHASE[s_phase], .presses = s_presses, .seconds_ago = -1 };
     /* While it presses, "unclear" only stands by for a restart. */
     if (s_phase != PHASE_PRESSING) (void)strlcpy(state->last_press, s_last_press, sizeof(state->last_press));
+    if (s_phase == PHASE_PRESSING || s_last_press[0] != '\0') state->action = s_action;
     if (state->last_press[0] != '\0' && s_press_ended_us >= 0) {
         state->seconds_ago = (int32_t)((esp_timer_get_time() - s_press_ended_us) / 1000000);
     }

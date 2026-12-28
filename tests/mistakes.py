@@ -91,6 +91,10 @@ MISTAKES = {  # name: (file, right, wrong)
     'nobody learns how long ago the press was': (BUTTON, '    s_press_ended_us = esp_timer_get_time();\n', ''),
     'after a restart the KVM makes up how long ago the press was': (BUTTON,
         "if (state->last_press[0] != '\\0' && s_press_ended_us >= 0) {", "if (state->last_press[0] != '\\0') {"),
+    'after a restart the KVM makes up what the last press was': (BUTTON, 'static const char *s_action;', 'static const char *s_action = "power-short";'),
+    'the KVM keeps the action of a press that it has forgotten': (BUTTON,
+        "if (s_phase == PHASE_PRESSING || s_last_press[0] != '\\0') state->action", 'state->action'),
+    'the KVM takes a force-off for a short press': (BUTTON, 's_action = is_long ? "power-long" : "power-short";', 's_action = "power-short";'),
     'the KVM hangs for ever with Bluetooth': (BUTTON, '    (void)esp_timer_start_once(s_job_timer, JOB_MAX_MS * 1000ULL);\n', ''),
 }
 

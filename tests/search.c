@@ -57,11 +57,16 @@ static char panel[JETKVM_POWER_BUTTON_JSON_MAX];
 
 struct call { const char *(*run)(const char *); const char *arg, *error; bool over; };
 static struct call call;
+static struct { const char *action; int life; } accepted; /* the last press that the KVM has accepted */
 
 static void call_task(void *arg)
 {
     (void)arg;
     call.error = call.run(call.arg);
+    if (call.error == NULL && call.arg != NULL && strncmp(call.arg, "power-", 6) == 0) {
+        accepted.action = call.arg;
+        accepted.life = sim.device[KVM].life;
+    }
     call.over = true;
 }
 
@@ -115,11 +120,24 @@ static void check_seconds(void)
     clock_seen.at = sim.now;
 }
 
+/* The same for the action of that press. */
+static void check_action(void)
+{
+    jetkvm_power_button_state_t state;
+    jetkvm_power_button_state(&state);
+    const bool press = strcmp(state.phase, "pressing") == 0 || state.last_press[0] != '\0';
+    const char *right = press && accepted.life == sim.device[KVM].life ? accepted.action : NULL;
+    if (right == NULL ? state.action != NULL : state.action == NULL || strcmp(state.action, right) != 0) {
+        broken("the last press was %s, but the KVM says %s", right ? right : "not known", state.action ? state.action : "nothing");
+    }
+}
+
 static const char *describe(const char *unused)
 {
     (void)unused;
     jetkvm_power_button_describe(panel, sizeof(panel));
     check_seconds();
+    check_action();
     return NULL;
 }
 static void look(void) { do (void)ask_kvm(describe, NULL); while (!call.over && sim.wrong[0] == '\0'); }
@@ -606,7 +624,7 @@ static void play(const struct scenario *scenario)
     steps = 0;
     hesitation_ms = 0;
     memset(&clock_seen, 0, sizeof(clock_seen));
-    clock_seen.life = -1;
+    clock_seen.life = accepted.life = -1;
     scenario->play();
     runs++;
 }

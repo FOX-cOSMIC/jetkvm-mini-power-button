@@ -2486,7 +2486,7 @@ index e63d083..cbf6448 100644
      JETKVM_HTTP_SERVER_TASK_PRIORITY=${JETKVM_HTTP_SERVER_TASK_PRIORITY}
  )
 diff --git a/components/webrtc_transport/api_mcp.c b/components/webrtc_transport/api_mcp.c
-index cde8f16..a5a7b3f 100644
+index cde8f16..4a05455 100644
 --- a/components/webrtc_transport/api_mcp.c
 +++ b/components/webrtc_transport/api_mcp.c
 @@ -17,7 +17,9 @@
@@ -2532,7 +2532,7 @@ index cde8f16..a5a7b3f 100644
      /* A text too long for `text`; it replaces it. It is long_text_heap, or
       * a string of long_text_json. */
      const char *long_text;
-@@ -904,21 +914,173 @@ static bool tool_paste_text(tool_run_t *run)
+@@ -904,21 +914,188 @@ static bool tool_paste_text(tool_run_t *run)
          (unsigned)utf8_characters(text), keys);
  }
  
@@ -2705,7 +2705,20 @@ index cde8f16..a5a7b3f 100644
 +        return true;
 +    }
 +    char why[160];
-+    if (button.presses != count) {
++    const char *last_action = power_action(&button);
++    if (button.presses == count + 1U && strcmp(last_action, action) == 0) {
++        /* An agent that gets only this answer must not take its own press
++         * for that of a stranger. */
++        snprintf(why, sizeof(why),
++                 "presses=%u is not the number any more. The last %s is most "
++                 "likely this very call, which arrived twice: treat it as "
++                 "your own.", (unsigned)count, action);
++    } else if (button.presses != count && button.action) {
++        snprintf(why, sizeof(why),
++                 "presses=%u is not the current number. The last action was "
++                 "%s, perhaps by an earlier call of yours or by a person.",
++                 (unsigned)count, last_action);
++    } else if (button.presses != count) {
 +        snprintf(why, sizeof(why),
 +                 "presses=%u is not the number any more. Perhaps an earlier "
 +                 "call of yours went through, or a person pressed.",
@@ -2713,11 +2726,13 @@ index cde8f16..a5a7b3f 100644
 +    } else {
 +        snprintf(why, sizeof(why), "The KVM says: %s.", error);
 +    }
-+    return power_refused(run, why);
++    power_answer(run, POWER_TEXT_NOTHING_PRESSED, why, &button,
++                 power_picture(run));
++    return false;
  }
  
  static bool tool_mount_image(tool_run_t *run)
-@@ -1126,7 +1288,7 @@ typedef struct {
+@@ -1126,7 +1303,7 @@ typedef struct {
  
  static const char *const BUTTONS[] = { "left", "right", "middle", NULL };
  static const char *const DIRECTIONS[] = { "up", "down", "left", "right", NULL };
@@ -2726,7 +2741,7 @@ index cde8f16..a5a7b3f 100644
  static const char *const MEDIA_MODES[] = { "cdrom", "disk", NULL };
  
  static const tool_t TOOLS[] = {
-@@ -1244,13 +1406,45 @@ static const tool_t TOOLS[] = {
+@@ -1244,13 +1421,46 @@ static const tool_t TOOLS[] = {
                false },
          },
      },
@@ -2737,11 +2752,12 @@ index cde8f16..a5a7b3f 100644
 +            "it before each press and until the press is over. The first line "
 +            "has presses, the number of presses so far; state, what the "
 +            "button does now; last, how the last press ended; picture, "
-+            "whether the computer sends one; usb, its USB connection; and "
-+            "ago, the seconds since the last press ended. "
++            "whether the computer sends one; usb, its USB connection; ago, "
++            "the seconds since the last press ended; and action, whether the "
++            "last or running press is a press or a force_off. "
 +            "The text after it says what that means and what to do next. "
-+            "Use wait instead of many calls in a row. A missing picture or USB connection does not prove that the "
-+            "computer is off.",
++            "Use wait instead of many calls in a row. A missing picture or "
++            "USB connection does not prove that the computer is off.",
 +        .properties = {
 +            { "wait", "integer",
 +              "0 to 30 seconds: answer when a press ends or when the picture "
@@ -2777,15 +2793,18 @@ index cde8f16..a5a7b3f 100644
      {
 diff --git a/components/webrtc_transport/power_text.c b/components/webrtc_transport/power_text.c
 new file mode 100644
-index 0000000..df79f4e
+index 0000000..3980b9b
 --- /dev/null
 +++ b/components/webrtc_transport/power_text.c
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,229 @@
 +#include "power_text.h"
 +
 +#include <stdint.h>
 +#include <stdio.h>
 +#include <string.h>
++
++/* So long after force_off, nothing should come from the computer any more. */
++#define POWER_GONE_S 30
 +
 +typedef struct {
 +    const char *last;
@@ -2837,6 +2856,13 @@ index 0000000..df79f4e
 +      "same, a person has to test the Bot in the SwitchBot app." },
 +};
 +
++static const char SHORT_PRESSED[] =
++    "The button device confirmed the short press. The computer can take some "
++    "minutes to start, and one more press meanwhile can switch it off. "
++    "usb=configured after not-attached shows that it is on again, also "
++    "without a picture. If nothing at all has changed after about 3 minutes, "
++    "a computer that hangs needs force_off: call power with presses=%u.";
++
 +static const char NO_PROOF[] =
 +    " A missing picture or USB connection does not prove that the computer is "
 +    "off.";
@@ -2857,6 +2883,41 @@ index 0000000..df79f4e
 +    return &RESULTS[0];
 +}
 +
++const char *power_action(const jetkvm_power_button_state_t *button)
++{
++    return button->action == NULL ? "none" :
++        strcmp(button->action, "power-long") == 0 ? "force_off" : "press";
++}
++
++/* After force_off, a computer that is off needs a press and no patience. */
++static void after_force_off(char *part, size_t size,
++                            const jetkvm_power_button_state_t *button,
++                            bool present)
++{
++    const unsigned presses = (unsigned)button->presses;
++    if (!present) {
++        snprintf(part, size,
++                 "There is no picture and no USB connection, so take the "
++                 "computer as off. Waiting does not start it. It needs a "
++                 "short press now: call power with action=press and "
++                 "presses=%u.", presses);
++    } else if (button->seconds_ago < POWER_GONE_S) {
++        snprintf(part, size,
++                 "The picture or the USB connection can take some seconds to "
++                 "go. Call power_status with wait=30. When both are gone, the "
++                 "computer needs a short press.");
++    } else {
++        snprintf(part, size,
++                 "But %d seconds later there is a picture or a USB "
++                 "connection. Most likely the computer is still on, or on "
++                 "again. Look at a screenshot. If it still hangs, call power "
++                 "with action=force_off and presses=%u. If that changes "
++                 "nothing either, a person has to check whether the button "
++                 "device reaches the computer's power button.",
++                 (int)button->seconds_ago, presses);
++    }
++}
++
 +void power_text(char *text, size_t size, power_text_kind_t kind,
 +                const char *why, const jetkvm_power_button_state_t *button,
 +                bool picture, const char *usb)
@@ -2873,6 +2934,9 @@ index 0000000..df79f4e
 +        strcmp(result->last, "pressed") == 0 ||
 +        strcmp(result->last, "not-pressed") == 0 ||
 +        strcmp(result->last, "unclear") == 0 ? result->last : "refused";
++    const bool confirmed = strcmp(last, "pressed") == 0;
++    const bool unclear = strcmp(last, "unclear") == 0;
++    const char *action = power_action(button);
 +    char usb_word[POWER_USB_MAX];
 +    snprintf(usb_word, sizeof(usb_word), "%s", usb);
 +    for (char *space; (space = strchr(usb_word, ' ')) != NULL;) {
@@ -2884,11 +2948,17 @@ index 0000000..df79f4e
 +        snprintf(ago, sizeof(ago), "%d", (int)button->seconds_ago);
 +    }
 +    snprintf(text, size,
-+             "%spresses=%u state=%s last=%s picture=%s usb=%s ago=%s\n",
++             "%spresses=%u state=%s last=%s picture=%s usb=%s ago=%s "
++             "action=%s\n",
 +             STARTS[kind], (unsigned)button->presses,
 +             idle && !button->paired ? "no-button" : button->phase, last,
-+             picture ? "yes" : "no", usb_word, ago);
++             picture ? "yes" : "no", usb_word, ago, action);
 +
++    /* What shows that the computer is on. "attached" does not: a computer
++     * that is off can still power its USB ports. */
++    const bool unknown = strcmp(usb, "unknown") == 0;
++    const bool present = picture || strcmp(usb, "configured") == 0 ||
++        strcmp(usb, "addressed") == 0;
 +    char part[POWER_TEXT_MAX];
 +    if (kind == POWER_TEXT_STARTED) {
 +        snprintf(part, sizeof(part),
@@ -2919,8 +2989,15 @@ index 0000000..df79f4e
 +            "the computer on nor force it off. Only a person can set one up, "
 +            "on the KVM's web page. If the computer only sleeps, call power "
 +            "with wake.");
++    } else if ((confirmed || unclear) && strcmp(action, "force_off") == 0 &&
++               (present || !unknown)) {
++        add(text, size, confirmed ?
++            "The button device confirmed force_off. " :
++            "force_off may or may not have happened. ");
++        after_force_off(part, sizeof(part), button, present);
++        add(text, size, part);
 +    } else {
-+        if (strcmp(last, "pressed") == 0 || strcmp(last, "unclear") == 0) {
++        if (confirmed || unclear) {
 +            const bool known = button->seconds_ago >= 0;
 +            if (known) {
 +                snprintf(part, sizeof(part),
@@ -2935,8 +3012,15 @@ index 0000000..df79f4e
 +                     "decide. ", known ? "ago=180" : "6 calls");
 +            add(text, size, part);
 +        }
-+        snprintf(part, sizeof(part), result->text, (unsigned)button->presses);
++        snprintf(part, sizeof(part),
++                 confirmed && strcmp(action, "press") == 0 ? SHORT_PRESSED :
++                 result->text, (unsigned)button->presses);
 +        add(text, size, part);
++        if (result->last[0] == '\0' && !present && !unknown) {
++            add(text, size,
++                " The computer may simply be off, so try a short press before "
++                "force_off.");
++        }
 +        if (!picture || strcmp(usb, "configured") != 0) {
 +            add(text, size, NO_PROOF);
 +        }
@@ -2944,10 +3028,10 @@ index 0000000..df79f4e
 +}
 diff --git a/components/webrtc_transport/power_text.h b/components/webrtc_transport/power_text.h
 new file mode 100644
-index 0000000..816e46f
+index 0000000..af2d41e
 --- /dev/null
 +++ b/components/webrtc_transport/power_text.h
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,29 @@
 +/* What an AI agent reads about the computer's power button: one line for
 + * programs, then what it means and what to do next. */
 +#pragma once
@@ -2967,6 +3051,10 @@ index 0000000..816e46f
 +    POWER_TEXT_STARTED,
 +    POWER_TEXT_NOTHING_PRESSED,
 +} power_text_kind_t;
++
++/* The action of the last or the running press as the tool power names it,
++ * "none" when the KVM does not know it. */
++const char *power_action(const jetkvm_power_button_state_t *button);
 +
 +/* usb is the USB state of getUSBState. why, for POWER_TEXT_NOTHING_PRESSED,
 + * is the reason as a sentence. */
@@ -3007,10 +3095,10 @@ index 3b6f038..4d82830 100755
  node "${component_dir}/tests/check_acceptance_page.mjs"
 diff --git a/components/webrtc_transport/tests/test_power_text.c b/components/webrtc_transport/tests/test_power_text.c
 new file mode 100644
-index 0000000..020ffa5
+index 0000000..c518f50
 --- /dev/null
 +++ b/components/webrtc_transport/tests/test_power_text.c
-@@ -0,0 +1,223 @@
+@@ -0,0 +1,347 @@
 +#include <assert.h>
 +#include <stdint.h>
 +#include <stdio.h>
@@ -3020,6 +3108,7 @@ index 0000000..020ffa5
 +
 +static char text[POWER_TEXT_MAX];
 +static int32_t ago = -1;
++static const char *action; /* as the button's state names it */
 +
 +static const char *say(power_text_kind_t kind, const char *why, bool paired,
 +                       const char *phase, uint32_t presses, const char *last,
@@ -3027,7 +3116,7 @@ index 0000000..020ffa5
 +{
 +    jetkvm_power_button_state_t button = {
 +        .paired = paired, .phase = phase, .presses = presses,
-+        .seconds_ago = ago,
++        .seconds_ago = ago, .action = action,
 +    };
 +    snprintf(button.last_press, sizeof(button.last_press), "%s", last);
 +    memset(text, 'x', sizeof(text));
@@ -3063,7 +3152,7 @@ index 0000000..020ffa5
 +static void test_results(void)
 +{
 +    say(POWER_TEXT_STATUS, NULL, true, "idle", 6, "pressed", true, "configured");
-+    line("presses=6 state=idle last=pressed picture=yes usb=configured ago=none");
++    line("presses=6 state=idle last=pressed picture=yes usb=configured ago=none action=none");
 +    has("confirmed");
 +    has("force_off");
 +    has("presses=6");
@@ -3071,14 +3160,14 @@ index 0000000..020ffa5
 +    has_not(NO_PROOF);
 +
 +    say(POWER_TEXT_STATUS, NULL, true, "idle", 7, "not-pressed", false, "not attached");
-+    line("presses=7 state=idle last=not-pressed picture=no usb=not-attached ago=none");
++    line("presses=7 state=idle last=not-pressed picture=no usb=not-attached ago=none action=none");
 +    has("did not happen");
 +    has("safe");
 +    has("presses=7");
 +    has(NO_PROOF);
 +
 +    say(POWER_TEXT_STATUS, NULL, true, "idle", 8, "unclear", true, "suspended");
-+    line("presses=8 state=idle last=unclear picture=yes usb=suspended ago=none");
++    line("presses=8 state=idle last=unclear picture=yes usb=suspended ago=none action=none");
 +    has("may or may not");
 +    has("Look first");
 +    has("screenshot");
@@ -3086,7 +3175,7 @@ index 0000000..020ffa5
 +    has(NO_PROOF);
 +
 +    say(POWER_TEXT_STATUS, NULL, true, "idle", 9, "", false, "configured");
-+    line("presses=9 state=idle last=none picture=no usb=configured ago=none");
++    line("presses=9 state=idle last=none picture=no usb=configured ago=none action=none");
 +    has("ten minutes");
 +    has("presses=9");
 +    has(NO_PROOF);
@@ -3099,8 +3188,8 @@ index 0000000..020ffa5
 +    for (int i = 0; i < 2; ++i) {
 +        ago = 42;
 +        say(POWER_TEXT_STATUS, NULL, true, "idle", 6, LASTS[i], true, "configured");
-+        char expected[96];
-+        snprintf(expected, sizeof(expected), "presses=6 state=idle last=%s picture=yes usb=configured ago=42", LASTS[i]);
++        char expected[112];
++        snprintf(expected, sizeof(expected), "presses=6 state=idle last=%s picture=yes usb=configured ago=42 action=none", LASTS[i]);
 +        line(expected);
 +        has("42 seconds ago");
 +        has("wait=30");
@@ -3120,16 +3209,132 @@ index 0000000..020ffa5
 +    has("3 minutes after a short press");
 +    ago = 7;
 +    say(POWER_TEXT_STATUS, NULL, true, "idle", 6, "not-pressed", true, "configured");
-+    line("presses=6 state=idle last=not-pressed picture=yes usb=configured ago=7");
++    line("presses=6 state=idle last=not-pressed picture=yes usb=configured ago=7 action=none");
 +    /* A result from before must not lend its time to the running press. */
 +    say(POWER_TEXT_STATUS, NULL, true, "pressing", 6, "pressed", true, "configured");
-+    line("presses=6 state=pressing last=none picture=yes usb=configured ago=none");
++    line("presses=6 state=pressing last=none picture=yes usb=configured ago=none action=none");
 +    has("wait=30");
 +    say(POWER_TEXT_STATUS, NULL, true, "idle", 6, "", true, "configured");
-+    line("presses=6 state=idle last=none picture=yes usb=configured ago=none");
++    line("presses=6 state=idle last=none picture=yes usb=configured ago=none action=none");
 +    ago = -1;
 +    say(POWER_TEXT_STARTED, NULL, true, "pressing", 5, "", true, "configured");
 +    has("wait=30");
++}
++
++/* The first line names the action of the last or the running press, in the
++ * words of the tool power. */
++static void test_action_field(void)
++{
++    ago = 5;
++    action = "power-short";
++    say(POWER_TEXT_STATUS, NULL, true, "idle", 6, "pressed", true, "configured");
++    line("presses=6 state=idle last=pressed picture=yes usb=configured ago=5 action=press");
++    say(POWER_TEXT_STATUS, NULL, true, "idle", 6, "not-pressed", true, "configured");
++    line("presses=6 state=idle last=not-pressed picture=yes usb=configured ago=5 action=press");
++    action = "power-long";
++    say(POWER_TEXT_STATUS, NULL, true, "idle", 6, "unclear", true, "configured");
++    line("presses=6 state=idle last=unclear picture=yes usb=configured ago=5 action=force_off");
++    say(POWER_TEXT_STATUS, NULL, true, "pressing", 6, "", true, "configured");
++    line("presses=6 state=pressing last=none picture=yes usb=configured ago=none action=force_off");
++    say(POWER_TEXT_STARTED, NULL, true, "pressing", 6, "", true, "configured");
++    line("started presses=6 state=pressing last=none picture=yes usb=configured ago=none action=force_off");
++    ago = -1;
++    action = NULL;
++}
++
++static void test_after_force_off(void)
++{
++    static const char *const LASTS[] = { "pressed", "unclear" };
++    static const char *const GONE[] = { "not attached", "suspended", "attached" };
++    action = "power-long";
++    for (int i = 0; i < 2; ++i) {
++        const char *how = i == 0 ? "confirmed" : "may or may not";
++        /* Nothing comes from the computer any more: it needs a press, not patience. */
++        for (int usb = 0; usb < 3; ++usb) {
++            ago = 2;
++            say(POWER_TEXT_STATUS, NULL, true, "idle", 7, LASTS[i], false, GONE[usb]);
++            has(how);
++            has("take the computer as off");
++            has("action=press and presses=7");
++            has_not("wait=30");
++            has_not("3 minutes");
++            has_not(NO_PROOF);
++        }
++        /* Right after it, something can still be there. */
++        for (ago = 0; ago < 30; ago += 29) {
++            say(POWER_TEXT_STATUS, NULL, true, "idle", 7, LASTS[i], true, "not attached");
++            has(how);
++            has("wait=30");
++            has("short press");
++            has_not("as off");
++            has_not("presses=7,");
++            has_not("3 minutes");
++        }
++        /* After half a minute it is still on, or on again. */
++        for (int present = 0; present < 3; ++present) {
++            ago = 30;
++            say(POWER_TEXT_STATUS, NULL, true, "idle", 7, LASTS[i], present != 1, present == 0 ? "not attached" : "configured");
++            has(how);
++            has("30 seconds later");
++            has("Most likely the computer is still on, or on again");
++            has("screenshot");
++            has("action=force_off and presses=7");
++            has_not("as off");
++            has_not("3 minutes");
++        }
++        /* The KVM cannot read the USB state: no claim about it. */
++        say(POWER_TEXT_STATUS, NULL, true, "idle", 7, LASTS[i], false, "unknown");
++        has("3 minutes");
++        has_not("as off");
++        has(NO_PROOF);
++    }
++    ago = -1;
++    action = NULL;
++}
++
++static void test_after_a_short_press(void)
++{
++    ago = 42;
++    action = "power-short";
++    say(POWER_TEXT_STATUS, NULL, true, "idle", 7, "pressed", false, "not attached");
++    has("confirmed the short press");
++    has("for at least 3 minutes (ago=180)");
++    has("can switch it off");
++    has("hangs needs force_off");
++    has("presses=7");
++    has_not("After force_off");
++    has(NO_PROOF);
++    say(POWER_TEXT_STATUS, NULL, true, "idle", 7, "unclear", false, "not attached");
++    has("may or may not");
++    has("Look first");
++    has("3 minutes");
++    has_not("as off");
++    /* Not known, after a restart: both cases. */
++    ago = -1;
++    action = NULL;
++    say(POWER_TEXT_STATUS, NULL, true, "idle", 7, "pressed", false, "not attached");
++    has("After force_off it needs a press");
++    has_not("as off");
++}
++
++/* A computer that is off and one that hangs without a picture look the same.
++ * The short press does less harm. */
++static void test_the_first_try(void)
++{
++    static const char HINT[] = "may simply be off, so try a short press before force_off";
++    say(POWER_TEXT_STATUS, NULL, true, "idle", 0, "", false, "not attached");
++    has(HINT);
++    has(NO_PROOF);
++    say(POWER_TEXT_STATUS, NULL, true, "idle", 0, "", false, "suspended");
++    has(HINT);
++    say(POWER_TEXT_STATUS, NULL, true, "idle", 0, "", false, "configured");
++    has_not(HINT);
++    say(POWER_TEXT_STATUS, NULL, true, "idle", 0, "", true, "not attached");
++    has_not(HINT);
++    say(POWER_TEXT_STATUS, NULL, true, "idle", 0, "", false, "unknown");
++    has_not(HINT);
++    say(POWER_TEXT_STATUS, NULL, true, "idle", 0, "not-pressed", false, "not attached");
++    has_not(HINT);
 +}
 +
 +static void test_refusals(void)
@@ -3141,7 +3346,7 @@ index 0000000..020ffa5
 +    };
 +    for (size_t i = 0; i < sizeof(CAUSES) / sizeof(CAUSES[0]); ++i) {
 +        say(POWER_TEXT_STATUS, NULL, true, "idle", 3, CAUSES[i].last, true, "configured");
-+        line("presses=3 state=idle last=refused picture=yes usb=configured ago=none");
++        line("presses=3 state=idle last=refused picture=yes usb=configured ago=none action=none");
 +        has("did not happen");
 +        has("person");
 +        has(CAUSES[i].words);
@@ -3151,23 +3356,23 @@ index 0000000..020ffa5
 +static void test_states(void)
 +{
 +    say(POWER_TEXT_STATUS, NULL, true, "pressing", 4, "", true, "configured");
-+    line("presses=4 state=pressing last=none picture=yes usb=configured ago=none");
++    line("presses=4 state=pressing last=none picture=yes usb=configured ago=none action=none");
 +    has("Call power_status again");
 +
 +    /* A result from before must never pass for that of the running press. */
 +    say(POWER_TEXT_STATUS, NULL, true, "pressing", 4, "pressed", true, "configured");
-+    line("presses=4 state=pressing last=none picture=yes usb=configured ago=none");
++    line("presses=4 state=pressing last=none picture=yes usb=configured ago=none action=none");
 +    has_not("confirmed");
 +
 +    say(POWER_TEXT_STATUS, NULL, false, "searching", 0, "", false, "attached");
-+    line("presses=0 state=searching last=none picture=no usb=attached ago=none");
++    line("presses=0 state=searching last=none picture=no usb=attached ago=none action=none");
 +    has("being set up");
 +    say(POWER_TEXT_STATUS, NULL, true, "pairing", 0, "", false, "attached");
-+    line("presses=0 state=pairing last=none picture=no usb=attached ago=none");
++    line("presses=0 state=pairing last=none picture=no usb=attached ago=none action=none");
 +    has("being set up");
 +
 +    say(POWER_TEXT_STATUS, NULL, false, "idle", 0, "", false, "attached");
-+    line("presses=0 state=no-button last=none picture=no usb=attached ago=none");
++    line("presses=0 state=no-button last=none picture=no usb=attached ago=none action=none");
 +    has("person");
 +    has("wake");
 +    has_not("call power with press");
@@ -3176,18 +3381,18 @@ index 0000000..020ffa5
 +static void test_power(void)
 +{
 +    say(POWER_TEXT_STARTED, NULL, true, "pressing", 5, "", true, "configured");
-+    line("started presses=5 state=pressing last=none picture=yes usb=configured ago=none");
++    line("started presses=5 state=pressing last=none picture=yes usb=configured ago=none action=none");
 +    has("has started");
 +    has("power_status");
 +    has("presses=5");
 +
 +    /* The press can be over before the answer is written. */
 +    say(POWER_TEXT_STARTED, NULL, true, "idle", 5, "not-pressed", true, "configured");
-+    line("started presses=5 state=idle last=not-pressed picture=yes usb=configured ago=none");
++    line("started presses=5 state=idle last=not-pressed picture=yes usb=configured ago=none action=none");
 +    has("power_status");
 +
 +    say(POWER_TEXT_NOTHING_PRESSED, "The number of presses is 5 now.", true, "idle", 5, "unclear", true, "configured");
-+    line("nothing-pressed presses=5 state=idle last=unclear picture=yes usb=configured ago=none");
++    line("nothing-pressed presses=5 state=idle last=unclear picture=yes usb=configured ago=none action=none");
 +    has("\nThis call pressed nothing. The number of presses is 5 now. ");
 +    has("Look first");
 +}
@@ -3203,13 +3408,16 @@ index 0000000..020ffa5
 +    memset(why, 'w', sizeof(why) - 1U);
 +    why[sizeof(why) - 1U] = '\0';
 +    size_t longest = 0;
-+    ago = INT32_MAX;
 +    for (int kind = POWER_TEXT_STATUS; kind <= POWER_TEXT_NOTHING_PRESSED; ++kind) {
 +        for (size_t phase = 0; phase < 4; ++phase) {
 +            for (size_t last = 0; last < 9; ++last) {
-+                for (int paired = 0; paired < 2; ++paired) {
++                for (int variant = 0; variant < 2 * 3 * 2 * 2 * 2; ++variant) {
++                    static const char *const ACTIONS[] = { NULL, "power-short", "power-long" };
++                    const bool paired = variant % 2 != 0;
++                    action = ACTIONS[variant / 2 % 3];
++                    ago = variant / 6 % 2 != 0 ? INT32_MAX : 10;
 +                    say((power_text_kind_t)kind, why, paired, PHASES[phase], UINT32_MAX, LASTS[last],
-+                        false, "not attached");
++                        variant / 12 % 2 != 0, variant / 24 != 0 ? "configured" : "not attached");
 +                    const size_t length = strlen(text);
 +                    longest = length > longest ? length : longest;
 +                    if (length >= sizeof(text) - 1U) fprintf(stderr, "cut off: %s\n", text);
@@ -3228,6 +3436,10 @@ index 0000000..020ffa5
 +{
 +    test_results();
 +    test_waiting();
++    test_action_field();
++    test_after_force_off();
++    test_after_a_short_press();
++    test_the_first_try();
 +    test_refusals();
 +    test_states();
 +    test_power();
@@ -3236,10 +3448,10 @@ index 0000000..020ffa5
 +}
 diff --git a/components/webrtc_transport/tests/test_power_tools.py b/components/webrtc_transport/tests/test_power_tools.py
 new file mode 100644
-index 0000000..86bfae9
+index 0000000..5c9f38c
 --- /dev/null
 +++ b/components/webrtc_transport/tests/test_power_tools.py
-@@ -0,0 +1,439 @@
+@@ -0,0 +1,482 @@
 +#!/usr/bin/env python3
 +"""Run the MCP tools power and power_status against a scripted power button."""
 +from pathlib import Path
@@ -3269,6 +3481,7 @@ index 0000000..86bfae9
 +
 +assert '.role = JETKVM_API_ROLE_VIEW' in tool('power_status')
 +assert '{ "wait", "integer"' in tool('power_status')
++assert 'action' in tool('power_status') and 'force_off' in tool('power_status')
 +assert all('wait' in tool(name) for name in ('power_status', 'power'))
 +assert 'wait=30' in source[source.index('MCP_INSTRUCTIONS[] ='):source.index('MCP_PROTOCOL_VERSIONS')]
 +assert '.role = JETKVM_API_ROLE_CONTROL' in tool('power')
@@ -3307,7 +3520,7 @@ index 0000000..86bfae9
 +static bool available, paired, ready;
 +static const char *phase, *usb;
 +static uint32_t presses;
-+static const char *last, *refusal;
++static const char *last, *refusal, *last_action; /* NULL: from before a restart of the KVM */
 +static int64_t press_ends_us;   /* of a running press */
 +static bool ready_after_press;
 +static jetkvm_video_screenshot_result_t probe_result;
@@ -3346,6 +3559,7 @@ index 0000000..86bfae9
 +    assert(available);
 +    *state = (jetkvm_power_button_state_t){ .paired = paired, .phase = phase, .presses = presses,
 +        .seconds_ago = press_ended_us != 0 && last[0] != '\0' ? (int32_t)((now_us - press_ended_us) / 1000000) : -1 };
++    if (strcmp(phase, "pressing") == 0 || last[0] != '\0') state->action = last_action;
 +    snprintf(state->last_press, sizeof(state->last_press), "%s", last);
 +}
 +const char *jetkvm_power_button_press_once(const char *action, uint32_t count)
@@ -3357,6 +3571,7 @@ index 0000000..86bfae9
 +    ++presses;
 +    phase = "pressing";
 +    last = "";
++    last_action = action;
 +    press_ends_us = now_us + 6000000;
 +    return NULL;
 +}
@@ -3410,7 +3625,7 @@ index 0000000..86bfae9
 +    usb = "configured";
 +    presses = 5;
 +    last = "";
-+    refusal = NULL;
++    refusal = last_action = NULL;
 +    probe_result = JETKVM_VIDEO_SCREENSHOT_OK;
 +    probe_ms = 20;
 +    probes = wakes = looks = 0;
@@ -3437,7 +3652,7 @@ index 0000000..86bfae9
 +    last = "unclear";
 +    const int64_t start = now_us;
 +    assert(call(tool_power_status, NULL));
-+    line("presses=5 state=idle last=unclear picture=yes usb=configured ago=none");
++    line("presses=5 state=idle last=unclear picture=yes usb=configured ago=none action=none");
 +    assert(ms_since(start) < 100);
 +}
 +static void status_waits_for_the_end_of_a_press(void)
@@ -3447,7 +3662,7 @@ index 0000000..86bfae9
 +    ready_after_press = false;
 +    const int64_t start = now_us;
 +    assert(call(tool_power_status, NULL));
-+    line("presses=5 state=idle last=pressed picture=no usb=configured ago=0");
++    line("presses=5 state=idle last=pressed picture=no usb=configured ago=0 action=none");
 +    assert(ms_since(start) >= 4000 && ms_since(start) < 5000);
 +}
 +static void status_waits_ten_seconds_at_most(void)
@@ -3459,7 +3674,7 @@ index 0000000..86bfae9
 +        probe_ms = PROBES[i];
 +        const int64_t start = now_us;
 +        assert(call(tool_power_status, NULL));
-+        line("presses=5 state=pressing last=none picture=yes usb=configured ago=none");
++        line("presses=5 state=pressing last=none picture=yes usb=configured ago=none action=none");
 +        assert(ms_since(start) >= 9500 && ms_since(start) <= 10500);
 +    }
 +}
@@ -3477,13 +3692,13 @@ index 0000000..86bfae9
 +    ready_at_us = now_us + 12000000;
 +    int64_t start = now_us;
 +    assert(call(tool_power_status, "{\"wait\":30}"));
-+    line("presses=5 state=idle last=none picture=yes usb=configured ago=none");
++    line("presses=5 state=idle last=none picture=yes usb=configured ago=none action=none");
 +    between(ms_since(start), 12000, 13500);
 +    begin();
 +    ready_at_us = now_us + 5000000;
 +    start = now_us;
 +    assert(call(tool_power_status, "{\"wait\":30}"));
-+    line("presses=5 state=idle last=none picture=no usb=configured ago=none");
++    line("presses=5 state=idle last=none picture=no usb=configured ago=none action=none");
 +    between(ms_since(start), 5000, 6500);
 +    /* the USB connection */
 +    begin();
@@ -3491,14 +3706,14 @@ index 0000000..86bfae9
 +    usb_at_us = now_us + 20000000;
 +    start = now_us;
 +    assert(call(tool_power_status, "{\"wait\":30}"));
-+    line("presses=5 state=idle last=none picture=yes usb=configured ago=none");
++    line("presses=5 state=idle last=none picture=yes usb=configured ago=none action=none");
 +    between(ms_since(start), 20000, 21500);
 +    /* the end of a press */
 +    begin();
 +    running(15000);
 +    start = now_us;
 +    assert(call(tool_power_status, "{\"wait\":30}"));
-+    line("presses=5 state=idle last=pressed picture=yes usb=configured ago=0");
++    line("presses=5 state=idle last=pressed picture=yes usb=configured ago=0 action=none");
 +    between(ms_since(start), 15000, 15500);
 +}
 +static void wait_ends_after_its_time(void)
@@ -3510,7 +3725,7 @@ index 0000000..86bfae9
 +        begin();
 +        const int64_t start = now_us;
 +        assert(call(tool_power_status, TIMES[i].json));
-+        line("presses=5 state=idle last=none picture=yes usb=configured ago=none");
++        line("presses=5 state=idle last=none picture=yes usb=configured ago=none action=none");
 +        between(ms_since(start), TIMES[i].least, TIMES[i].most);
 +        /* one screenshot at most, and one look at the picture a second */
 +        assert(probes == 1);
@@ -3527,7 +3742,7 @@ index 0000000..86bfae9
 +    running(60000);
 +    start = now_us;
 +    assert(call(tool_power_status, "{\"wait\":0}"));
-+    line("presses=5 state=pressing last=none picture=yes usb=configured ago=none");
++    line("presses=5 state=pressing last=none picture=yes usb=configured ago=none action=none");
 +    between(ms_since(start), 0, 100);
 +    /* Without wait only the press counts, as before. */
 +    begin();
@@ -3535,7 +3750,7 @@ index 0000000..86bfae9
 +    ready_at_us = now_us + 2000000;
 +    start = now_us;
 +    assert(call(tool_power_status, NULL));
-+    line("presses=5 state=idle last=pressed picture=yes usb=configured ago=0");
++    line("presses=5 state=idle last=pressed picture=yes usb=configured ago=0 action=none");
 +    between(ms_since(start), 6000, 6300);
 +}
 +static void a_picture_that_only_the_probe_sees_is_no_change(void)
@@ -3544,7 +3759,7 @@ index 0000000..86bfae9
 +    ready = false; /* the probe says yes */
 +    const int64_t start = now_us;
 +    assert(call(tool_power_status, "{\"wait\":10}"));
-+    line("presses=5 state=idle last=none picture=yes usb=configured ago=none");
++    line("presses=5 state=idle last=none picture=yes usb=configured ago=none action=none");
 +    between(ms_since(start), 10000, 10300);
 +}
 +static void a_wrong_wait_does_nothing(void)
@@ -3566,40 +3781,79 @@ index 0000000..86bfae9
 +    begin();
 +    ready = false;
 +    assert(call(tool_power_status, NULL));
-+    line("presses=5 state=idle last=none picture=yes usb=configured ago=none");
++    line("presses=5 state=idle last=none picture=yes usb=configured ago=none action=none");
 +    begin();
 +    probe_result = JETKVM_VIDEO_SCREENSHOT_NO_SIGNAL;
 +    usb = "not attached";
 +    assert(call(tool_power_status, NULL));
-+    line("presses=5 state=idle last=none picture=no usb=not-attached ago=none");
++    line("presses=5 state=idle last=none picture=no usb=not-attached ago=none action=none");
 +    begin();
 +    probe_result = JETKVM_VIDEO_SCREENSHOT_SESSION_START;
 +    usb = NULL;
 +    assert(call(tool_power_status, NULL));
-+    line("presses=5 state=idle last=none picture=yes usb=unknown ago=none");
++    line("presses=5 state=idle last=none picture=yes usb=unknown ago=none action=none");
 +}
++static void line_of(const char *format, const char *action)
++{
++    char expected[160];
++    snprintf(expected, sizeof(expected), format, action);
++    line(expected);
++}
++static void has(const char *words, bool wanted)
++{
++    if ((strstr(result.text, words) != NULL) != wanted) fprintf(stderr, "\"%s\" is %sin: %s\n", words, wanted ? "not " : "", result.text);
++    assert((strstr(result.text, words) != NULL) == wanted);
++}
++static const char TWICE[] = "most likely this very call, which arrived twice: treat it as your own.";
 +static void a_press_starts_and_returns(void)
 +{
-+    static const char *const CALLS[][2] = {
-+        { "{\"action\":\"press\",\"presses\":5}", "power-short@5 " },
-+        { "{\"action\":\"force_off\",\"presses\":5}", "power-long@5 " },
++    static const char *const CALLS[][4] = {
++        { "{\"action\":\"press\",\"presses\":5}", "power-short@5 ", "press", "The last press is " },
++        { "{\"action\":\"force_off\",\"presses\":5}", "power-long@5 ", "force_off", "The last force_off is " },
 +    };
 +    for (int i = 0; i < 2; ++i) {
 +        begin();
 +        const int64_t start = now_us;
 +        assert(call(tool_power, CALLS[i][0]));
 +        assert(strcmp(pressed, CALLS[i][1]) == 0);
-+        line("started presses=6 state=pressing last=none picture=yes usb=configured ago=none");
++        line_of("started presses=6 state=pressing last=none picture=yes usb=configured ago=none action=%s", CALLS[i][2]);
 +        assert(ms_since(start) < 500 && probes == 0);
 +        /* the same call again */
 +        assert(!call(tool_power, CALLS[i][0]));
 +        assert(strcmp(pressed, CALLS[i][1]) == 0);
-+        line("nothing-pressed presses=6 state=pressing last=none picture=yes usb=configured ago=none");
-+        assert(strstr(result.text, "presses=5"));
++        line_of("nothing-pressed presses=6 state=pressing last=none picture=yes usb=configured ago=none action=%s", CALLS[i][2]);
++        has("presses=5", true);
++        has(CALLS[i][3], true);
++        has(TWICE, true);
++        has("until state=idle", true);
++        has("a person", false);
 +        pass(6000);
 +        assert(!call(tool_power, CALLS[i][0]));
 +        assert(strcmp(pressed, CALLS[i][1]) == 0);
-+        line("nothing-pressed presses=6 state=idle last=pressed picture=yes usb=configured ago=0");
++        line_of("nothing-pressed presses=6 state=idle last=pressed picture=yes usb=configured ago=0 action=%s", CALLS[i][2]);
++        has(TWICE, true);
++    }
++}
++static void a_press_in_between_is_named(void)
++{
++    static const struct { const char *call, *action; uint32_t presses; const char *words; } CASES[] = {
++        /* another action, or more than one press since */
++        { "{\"action\":\"press\",\"presses\":5}", "power-long", 6, "The last action was force_off," },
++        { "{\"action\":\"force_off\",\"presses\":5}", "power-short", 6, "The last action was press," },
++        { "{\"action\":\"force_off\",\"presses\":5}", "power-long", 7, "The last action was force_off," },
++        { "{\"action\":\"force_off\",\"presses\":7}", "power-long", 6, "The last action was force_off," },
++        /* after a restart of the KVM */
++        { "{\"action\":\"press\",\"presses\":5}", NULL, 6, "Perhaps an earlier call of yours went through" },
++    };
++    for (size_t i = 0; i < sizeof(CASES) / sizeof(CASES[0]); ++i) {
++        begin();
++        presses = CASES[i].presses;
++        last = "pressed";
++        last_action = CASES[i].action;
++        assert(!call(tool_power, CASES[i].call));
++        has(CASES[i].words, true);
++        has("a person", true);
++        has(TWICE, false);
 +    }
 +}
 +static void a_call_without_a_good_number_presses_nothing(void)
@@ -3615,7 +3869,7 @@ index 0000000..86bfae9
 +        begin();
 +        assert(!call(tool_power, CALLS[i]));
 +        assert(pressed[0] == '\0' && wakes == 0);
-+        line("nothing-pressed presses=5 state=idle last=none picture=yes usb=configured ago=none");
++        line("nothing-pressed presses=5 state=idle last=none picture=yes usb=configured ago=none action=none");
 +        assert(strstr(result.text, "power_status") || strstr(result.text, "force_off"));
 +    }
 +}
@@ -3625,23 +3879,23 @@ index 0000000..86bfae9
 +    paired = false;
 +    refusal = "No power button is set up";
 +    assert(!call(tool_power, "{\"action\":\"press\",\"presses\":5}"));
-+    line("nothing-pressed presses=5 state=no-button last=none picture=yes usb=configured ago=none");
++    line("nothing-pressed presses=5 state=no-button last=none picture=yes usb=configured ago=none action=none");
 +    begin();
 +    phase = "searching";
 +    refusal = "Busy";
 +    assert(!call(tool_power, "{\"action\":\"press\",\"presses\":5}"));
-+    line("nothing-pressed presses=5 state=searching last=none picture=yes usb=configured ago=none");
++    line("nothing-pressed presses=5 state=searching last=none picture=yes usb=configured ago=none action=none");
 +    begin();
 +    refusal = "Out of memory";
 +    assert(!call(tool_power, "{\"action\":\"press\",\"presses\":5}"));
-+    line("nothing-pressed presses=5 state=idle last=none picture=yes usb=configured ago=none");
++    line("nothing-pressed presses=5 state=idle last=none picture=yes usb=configured ago=none action=none");
 +    assert(strstr(result.text, "Out of memory"));
 +    begin();
 +    available = false;
 +    assert(!call(tool_power, "{\"action\":\"press\",\"presses\":0}"));
-+    line("nothing-pressed presses=0 state=no-button last=none picture=yes usb=configured ago=none");
++    line("nothing-pressed presses=0 state=no-button last=none picture=yes usb=configured ago=none action=none");
 +    assert(call(tool_power_status, NULL));
-+    line("presses=0 state=no-button last=none picture=yes usb=configured ago=none");
++    line("presses=0 state=no-button last=none picture=yes usb=configured ago=none action=none");
 +}
 +static void wake_stays_as_it_was(void)
 +{
@@ -3660,6 +3914,7 @@ index 0000000..86bfae9
 +    a_wrong_wait_does_nothing();
 +    status_says_what_the_picture_is();
 +    a_press_starts_and_returns();
++    a_press_in_between_is_named();
 +    a_call_without_a_good_number_presses_nothing();
 +    a_refusal_says_why();
 +    wake_stays_as_it_was();
@@ -3716,7 +3971,7 @@ index a47a7e0..82eed6f 100644
       * into its own reply buffer, which the dispatcher fills only later. */
      context.virtual_media.list_files = rpc_list_virtual_media_files_api_adapter;
 diff --git a/docs/api.md b/docs/api.md
-index d15d097..d56e452 100644
+index d15d097..a58ae6a 100644
 --- a/docs/api.md
 +++ b/docs/api.md
 @@ -101,7 +101,8 @@ The role of the token sets the tools that the agent gets.
@@ -3729,7 +3984,7 @@ index d15d097..d56e452 100644
  | `mount_image` | Control | Connect a disk image from a URL as a virtual USB drive. |
  | `unmount_image` | Control | Remove the virtual USB drive. |
  | `terminal` | Control | Run commands in a shell on the computer, as text. Needs OS Services. |
-@@ -117,6 +118,38 @@ The role of the token sets the tools that the agent gets.
+@@ -117,6 +118,39 @@ The role of the token sets the tools that the agent gets.
  - `paste_text` and `copy_text` use the clipboard of the connected computer. They need OS Services on that computer, with clipboard sharing on. Without it, the call returns an error that tells the agent to use `type_text` or to read the text from a screenshot. `copy_text` returns the text that is on the clipboard, so the agent selects the text and presses the copy shortcut first.
  - A failed tool call returns a result with `isError` and a message that says what to do.
  
@@ -3745,7 +4000,7 @@ index d15d097..d56e452 100644
 +The text of both tools starts with one line for programs. The rest of the text says what the line means and what to do next.
 +
 +```
-+presses=6 state=idle last=pressed picture=yes usb=configured ago=42
++presses=6 state=idle last=pressed picture=yes usb=configured ago=42 action=press
 +```
 +
 +| Field | Values |
@@ -3756,10 +4011,11 @@ index d15d097..d56e452 100644
 +| `picture` | `yes` or `no`: whether the computer sends a picture. Video capture stops when nobody uses it, and only `power_status` starts it. In the answer of `power`, `no` can also mean that capture is off. |
 +| `usb` | The state of `getUSBState`, with `-` for the space: `configured`, `suspended`, `addressed`, `attached` or `not-attached`. `unknown` when it cannot be read. |
 +| `ago` | Seconds since the last press ended. `none` when `last` is `none`, or when the Mini has restarted since that press. |
++| `action` | The last press, or the one that runs: `press` or `force_off`. `none` when there is no result and no running press, or when the Mini has restarted since that press. |
 +
-+A computer can be on without a picture and without a USB connection.
++A computer can be on without a picture and without a USB connection. Only after `force_off` does the text tell the agent to take a computer without both as off and to press at once.
 +
-+`power` puts `started` or `nothing-pressed` in front of this line. With `nothing-pressed`, the result has `isError`, and the result of the last press stays as it was. `wake` returns a screenshot and not this line.
++`power` puts `started` or `nothing-pressed` in front of this line. With `nothing-pressed`, the result has `isError`, and the result of the last press stays as it was. If the number is exactly one behind and `action` is the same, the text says that the press is most likely this very call, which arrived twice. `wake` returns a screenshot and not this line.
 +
 +If the Mini cannot save the new number, `power` does not press, and the result is `not-pressed`: after a restart, the same call would press a second time.
 +
@@ -3768,7 +4024,7 @@ index d15d097..d56e452 100644
  ## Roles
  
  Each token has one role. A role includes the methods of the roles before it.
-@@ -124,7 +157,7 @@ Each token has one role. A role includes the methods of the roles before it.
+@@ -124,7 +158,7 @@ Each token has one role. A role includes the methods of the roles before it.
  | Role | The token can |
  |---|---|
  | View | Read the state of the Mini and of the connected computer. |
@@ -3777,7 +4033,7 @@ index d15d097..d56e452 100644
  | Admin | Change the settings of the Mini, update it, and reset it. |
  
  A method that is not in the View or Control list needs the Admin role.
-@@ -177,8 +210,8 @@ The methods are the methods of the web UI. They follow the firmware version, and
+@@ -177,8 +211,8 @@ The methods are the methods of the web UI. They follow the firmware version, and
  
  ## Differences from the JetKVM
  
@@ -3788,7 +4044,7 @@ index d15d097..d56e452 100644
  - The Mini limits the rate of the output that `terminal` reads. The JetKVM does not.
  - `list_methods` gives the method names without their parameters.
  - The Mini keeps a maximum of 16 tokens.
-@@ -200,15 +233,15 @@ components/jetkvm_api/tests/test_api_reference.py --update
+@@ -200,15 +234,15 @@ components/jetkvm_api/tests/test_api_reference.py --update
  <!-- methods:start -->
  ### View
  
