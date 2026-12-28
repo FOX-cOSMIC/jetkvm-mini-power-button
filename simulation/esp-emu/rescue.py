@@ -122,6 +122,7 @@ class Agent:
     def __init__(self, kvm, role='control'):
         self.kvm, self.role, self.calls, self.busy = kvm, role, 0, 0
         self.usb = []  # what power_status said about it, in order
+        self.thinks = lambda: 0  # s, before each press of a rescue
 
     async def ask(self, tool, **arguments):
         """Sends the same call again when no answer comes, as MCP clients do, or when the answer says so."""
@@ -176,10 +177,12 @@ class Agent:
         view, steps = await self.status(), []
         while on(view):
             steps.append('force_off')
+            await asyncio.sleep(self.thinks())
             await self.power('force_off', view['presses'])
             view = await self.settled()
         while not on(view):
             steps.append('press')
+            await asyncio.sleep(self.thinks())
             await self.power('press', view['presses'])
             view = await self.settled()
             end = time.monotonic() + 45  # it may be starting now, and another press would switch it off again
@@ -375,6 +378,7 @@ async def rescued(w, kvm, agent, computer, case):
     w.proxy.faults = {'lost answers': ['lose'], 'doubled calls': ['twice', 'again'], 'everything': ['lose', 'twice', 'again']}.get(case, ())
     taps, start, somebody = [], time.monotonic(), None
     if everything or 'person' in case:
+        agent.thinks = lambda: w.random.uniform(0, 4)  # or it would always be faster
         w.tasks.append(somebody := asyncio.create_task(person()))
     steps = await agent.rescue()
     expect('what happened to the computer', computer.did, ['forced off', 'switched on'])
