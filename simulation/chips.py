@@ -61,7 +61,7 @@ async def emulator_stopped(chips):
     hung = {chip.name: where for chip in chips if (where := await chip.frozen())}
     def harmless(tick, calls):
         return tick == 'stopped' and (
-            calls[0] in ('esp_cpu_wait_for_intr', 'vPortYield', 'crosscore_int_ll_get_state', Chip.LOG, Chip.SERIAL) or
+            calls[0] in ('esp_cpu_wait_for_intr', 'vPortYield', 'crosscore_int_ll_get_state', Chip.LOG, Chip.SERIAL, Chip.LINK) or
             calls[0] == 'vListInsert' and 'hci_uart_rx_task' in calls)
     return bool(hung) and all(harmless(*where) for where in hung.values()), hung or ''
 
@@ -263,6 +263,7 @@ class Chip:
 
     LOG = 'two lines with the same time'
     SERIAL = 'a command stuck in the serial port'
+    LINK = 'the link between the two chips of the Mini'
 
     def stood_still(self):
         """Whether the clock tick stopped for seconds while the chip's timers went on, which happens in the emulator

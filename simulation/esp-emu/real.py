@@ -454,6 +454,17 @@ class RealMini(RadioChip, Kvm):
                 raise TimeoutError(f'the Mini does not answer over the network: {answer}')
             await asyncio.sleep(0.5)
 
+    async def frozen(self):
+        """The link between the two emulated chips can lose its place when the radio chip stops in the middle of a message.
+        The Mini then stands still for ten seconds each time it reads from that chip, and its clock runs at about a tenth
+        of the usual speed. A program that hangs by itself does not slow the clock."""
+        clock = [(at, int(match[1]) / 1000) for at, text in self.log if (match := re.match(r'[IWE] \((\d+)\)', text))]
+        before = [one for one in clock if one[0] <= clock[-1][0] - 60]
+        if not before:
+            return None
+        real, own = (last - first for last, first in zip(clock[-1], before[-1]))
+        return ('stopped', [self.LINK]) if 0 <= own < real / 3 else None
+
     async def close(self):
         self.fault = ''
         for session in (*self.clocks, *filter(None, [self.usb])):

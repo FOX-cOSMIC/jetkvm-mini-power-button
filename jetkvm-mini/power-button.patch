@@ -623,7 +623,7 @@ index 0000000..3367b50
 +bool wifi_link_watch_dead(wifi_link_watch_t *watch, uint32_t join, bool address,
 +                          uint32_t gateway, bool answered);
 diff --git a/components/jetkvm_c5_wifi/jetkvm_c5_wifi.c b/components/jetkvm_c5_wifi/jetkvm_c5_wifi.c
-index fb0cfa3..875649b 100644
+index fb0cfa3..abc4813 100644
 --- a/components/jetkvm_c5_wifi/jetkvm_c5_wifi.c
 +++ b/components/jetkvm_c5_wifi/jetkvm_c5_wifi.c
 @@ -21,7 +21,9 @@
@@ -656,11 +656,13 @@ index fb0cfa3..875649b 100644
  #include "wifi_network_list.h"
  
  /* The web UI list keeps the strongest 32 SSIDs; saved networks are
-@@ -58,6 +66,15 @@
+@@ -58,6 +66,17 @@
  #define C5_PROV_CONNECT_ATTEMPTS 5U
  #define C5_PROV_NAME_CAPACITY 16U
  #define C5_STATUS_UPDATE_MS 10000U
 +#define C5_SILENT_ANSWERS_MAX 4U
++#define C5_GUARD_ROUNDS_MAX 18U
++#define C5_GUARD_TASK_STACK_BYTES (3U * 1024U)
 +/* The power button switches Bluetooth off and on again when it gets stuck in
 + * the middle of a press, with less than this in between. */
 +#define C5_BT_PAUSE_MS 3000U
@@ -672,7 +674,7 @@ index fb0cfa3..875649b 100644
  #define C5_STATUS_TASK_STACK_BYTES (16U * 1024U)
  #define C5_STATUS_TASK_CORE 0
  /* The connection task writes NVS, so its stack must be in internal RAM. */
-@@ -187,8 +204,6 @@ static bool s_wifi_started;
+@@ -187,8 +206,6 @@ static bool s_wifi_started;
  static bool s_c5_wifi_ready;
  static bool s_provisioning_manager_initialized;
  static bool s_provisioning_active;
@@ -681,7 +683,15 @@ index fb0cfa3..875649b 100644
  /* The factory MAC that the station took this boot (jetkvm_mac_address.h);
   * the BLE controller takes it too. */
  static bool s_factory_mac_in_use;
-@@ -236,6 +251,8 @@ static wifi_saved_network_t s_connect_request;
+@@ -197,6 +214,7 @@ static uint8_t s_factory_mac[6];
+ static struct ble_gap_event_listener s_gap_listener;
+ static esp_netif_t *s_station;
+ static TaskHandle_t s_status_task;
++static uint32_t s_status_rounds;
+ static bool s_station_connected;
+ static bool s_station_stopped;
+ static portMUX_TYPE s_settings_lock = portMUX_INITIALIZER_UNLOCKED;
+@@ -236,6 +254,8 @@ static wifi_saved_network_t s_connect_request;
  #define C5_NOTIFY_AP_EVENT (1U << 14)
  /* c5_conn_collect handles this one itself; it is never pending. */
  #define C5_NOTIFY_PROV_SAVE (1U << 15)
@@ -690,7 +700,7 @@ index fb0cfa3..875649b 100644
  /* Requests that end a join, a wait on the current network or a scan. */
  #define C5_NOTIFY_COMMANDS \
      (C5_NOTIFY_BAND | C5_NOTIFY_CONNECT_NOW | C5_NOTIFY_SETUP_START | C5_NOTIFY_AP_START)
-@@ -252,6 +269,8 @@ static uint16_t s_disconnect_reason;
+@@ -252,6 +272,8 @@ static uint16_t s_disconnect_reason;
  /* The AP admitted the station (WIFI_EVENT_STA_CONNECTED) and no disconnect
   * came since: a join that times out now waits for DHCP. */
  static bool s_station_associated;
@@ -699,7 +709,7 @@ index fb0cfa3..875649b 100644
  static bool s_ble_central_connected;
  /* When the last phone disconnected from BLE setup. */
  static TickType_t s_ble_central_left_at;
-@@ -872,26 +891,110 @@ cleanup:
+@@ -872,26 +894,110 @@ cleanup:
      return result;
  }
  
@@ -805,14 +815,14 @@ index fb0cfa3..875649b 100644
 +            return ESP_ERR_TIMEOUT;
          }
 +        vTaskDelay(pdMS_TO_TICKS(50));
-     }
++    }
 +    esp_err_t error = esp_hosted_bt_controller_init();
 +    if (error != ESP_OK) {
 +        /* A lost answer may have left the C5 half on: put it back first. */
 +        (void)esp_hosted_bt_controller_disable();
 +        (void)esp_hosted_bt_controller_deinit(false);
 +        error = esp_hosted_bt_controller_init();
-+    }
+     }
 +    if (error == ESP_OK) {
 +        error = esp_hosted_bt_controller_enable();
 +    }
@@ -825,7 +835,7 @@ index fb0cfa3..875649b 100644
  }
  
  /* Firmware before the saved-network list (0.5.6 and older) reads one
-@@ -1326,7 +1429,7 @@ static void c5_wifi_event_handler(void *argument, esp_event_base_t event_base,
+@@ -1326,7 +1432,7 @@ static void c5_wifi_event_handler(void *argument, esp_event_base_t event_base,
              } else {
                  s_provisioning_manager_initialized = false;
              }
@@ -834,7 +844,7 @@ index fb0cfa3..875649b 100644
              c5_conn_notify(C5_NOTIFY_PROV_END);
              break;
          }
-@@ -1388,6 +1491,8 @@ static void c5_wifi_event_handler(void *argument, esp_event_base_t event_base,
+@@ -1388,6 +1494,8 @@ static void c5_wifi_event_handler(void *argument, esp_event_base_t event_base,
              return;
          }
          if (event_id == WIFI_EVENT_STA_CONNECTED) {
@@ -843,7 +853,7 @@ index fb0cfa3..875649b 100644
              __atomic_store_n(&s_station_associated, true, __ATOMIC_RELEASE);
              /* A radio stop (a band switch, hotspot mode) removes the station
               * from lwIP, which clears lwIP's default interface, and IDF does
-@@ -1499,6 +1604,102 @@ void jetkvm_c5_wifi_pause_link_details(bool paused)
+@@ -1499,6 +1607,102 @@ void jetkvm_c5_wifi_pause_link_details(bool paused)
      }
  }
  
@@ -946,7 +956,7 @@ index fb0cfa3..875649b 100644
  static void c5_refresh_link_details(void)
  {
      static uint8_t last_channel;
-@@ -1506,14 +1707,15 @@ static void c5_refresh_link_details(void)
+@@ -1506,14 +1710,15 @@ static void c5_refresh_link_details(void)
          __atomic_load_n(&s_link_details_paused, __ATOMIC_ACQUIRE)) {
          return;
      }
@@ -966,7 +976,7 @@ index fb0cfa3..875649b 100644
          return;
      }
      portENTER_CRITICAL(&s_settings_lock);
-@@ -1543,7 +1745,10 @@ static void c5_status_task(void *argument)
+@@ -1543,10 +1748,32 @@ static void c5_status_task(void *argument)
      (void)argument;
      for (;;) {
          c5_refresh_link_details();
@@ -975,10 +985,46 @@ index fb0cfa3..875649b 100644
 +        if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(C5_STATUS_UPDATE_MS)) == 0U) {
 +            c5_watch_connection();
 +        }
++        __atomic_fetch_add(&s_status_rounds, 1U, __ATOMIC_ACQ_REL);
      }
  }
  
-@@ -1669,6 +1874,19 @@ static int c5_gap_event_listener(struct ble_gap_event *event, void *arg)
++/* The task above has almost the lowest priority, and the driver of the radio
++ * chip almost the highest. After a broken transfer, that driver can read
++ * without a pause. Then nobody would notice that the chip is gone. So this
++ * task, which nobody can hold up, restarts the KVM when the one above has not
++ * finished a round for 3 minutes. */
++static void c5_guard_task(void *argument)
++{
++    (void)argument;
++    uint32_t seen = 0;
++    for (unsigned still = 0; still < C5_GUARD_ROUNDS_MAX;) {
++        vTaskDelay(pdMS_TO_TICKS(C5_STATUS_UPDATE_MS));
++        const uint32_t rounds = __atomic_load_n(&s_status_rounds, __ATOMIC_ACQUIRE);
++        still = rounds == seen ? still + 1U : 0U;
++        seen = rounds;
++    }
++    esp_system_abort("nobody watches the radio chip any more");
++}
++
+ static void c5_start_or_wake_status_task(void)
+ {
+     if (s_status_task != NULL) {
+@@ -1561,6 +1788,13 @@ static void c5_start_or_wake_status_task(void)
+     if (created != pdPASS) {
+         s_status_task = NULL;
+         ESP_LOGW(TAG, "Wi-Fi signal monitor unavailable");
++        return;
++    }
++    created = xTaskCreateWithCaps(
++        c5_guard_task, "c5_wifi_guard", C5_GUARD_TASK_STACK_BYTES, NULL,
++        configMAX_PRIORITIES - 1, NULL, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++    if (created != pdPASS) {
++        ESP_LOGW(TAG, "Nobody guards the Wi-Fi signal monitor");
+     }
+ }
+ 
+@@ -1669,6 +1903,19 @@ static int c5_gap_event_listener(struct ble_gap_event *event, void *arg)
      return 0;
  }
  
@@ -998,7 +1044,7 @@ index fb0cfa3..875649b 100644
  static esp_err_t c5_start_ble_provisioning(void)
  {
      s_pending_station_config_valid = false;
-@@ -1682,27 +1900,15 @@ static esp_err_t c5_start_ble_provisioning(void)
+@@ -1682,27 +1929,15 @@ static esp_err_t c5_start_ble_provisioning(void)
                       esp_err_to_name(mac_error));
          }
      }
@@ -1028,7 +1074,7 @@ index fb0cfa3..875649b 100644
          return error;
      }
      (void)snprintf(s_provisioning_name, sizeof(s_provisioning_name),
-@@ -1734,7 +1940,7 @@ static esp_err_t c5_start_ble_provisioning(void)
+@@ -1734,7 +1969,7 @@ static esp_err_t c5_start_ble_provisioning(void)
          c5_pop_forget();
          ESP_LOGE(TAG, "BLE provisioning service start failed: %s",
                   esp_err_to_name(error));
@@ -1037,7 +1083,7 @@ index fb0cfa3..875649b 100644
          return error;
      }
      s_wifi_started = true;
-@@ -1852,6 +2058,10 @@ static void c5_conn_disconnect(void)
+@@ -1852,6 +2087,10 @@ static void c5_conn_disconnect(void)
      c5_conn_clear(C5_NOTIFY_DISCONNECTED);
      (void)esp_wifi_disconnect();
      (void)c5_conn_wait(C5_NOTIFY_DISCONNECTED, 3000U);
@@ -1048,7 +1094,7 @@ index fb0cfa3..875649b 100644
      c5_conn_clear(C5_NOTIFY_DISCONNECTED | C5_NOTIFY_GOT_IP);
  }
  
-@@ -1921,13 +2131,18 @@ static c5_join_result_t c5_join(const wifi_saved_network_t *network, uint8_t cha
+@@ -1921,13 +2160,18 @@ static c5_join_result_t c5_join(const wifi_saved_network_t *network, uint8_t cha
      /* Static IPv4 belongs to one network; set the IPv4 mode before joining. */
      jetkvm_network_settings_set_wifi_network(ssid);
  
@@ -1068,7 +1114,7 @@ index fb0cfa3..875649b 100644
          esp_err_t error = esp_wifi_set_config(WIFI_IF_STA, &config);
          if (error == ESP_OK) {
              error = esp_wifi_connect();
-@@ -1938,6 +2153,7 @@ static c5_join_result_t c5_join(const wifi_saved_network_t *network, uint8_t cha
+@@ -1938,6 +2182,7 @@ static c5_join_result_t c5_join(const wifi_saved_network_t *network, uint8_t cha
          }
          uint32_t bits = c5_conn_wait(C5_NOTIFY_GOT_IP | C5_NOTIFY_DISCONNECTED |
                                       C5_NOTIFY_COMMANDS, C5_JOIN_TIMEOUT_MS);
@@ -1076,7 +1122,7 @@ index fb0cfa3..875649b 100644
          c5_conn_clear(bits & (C5_NOTIFY_GOT_IP | C5_NOTIFY_DISCONNECTED));
          if ((bits & C5_NOTIFY_GOT_IP) != 0U &&
              __atomic_load_n(&s_station_connected, __ATOMIC_ACQUIRE)) {
-@@ -2005,6 +2221,7 @@ static c5_join_result_t c5_join(const wifi_saved_network_t *network, uint8_t cha
+@@ -2005,6 +2250,7 @@ static c5_join_result_t c5_join(const wifi_saved_network_t *network, uint8_t cha
          config.sta.channel = 0;
          config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
      }
@@ -1084,7 +1130,7 @@ index fb0cfa3..875649b 100644
      memset(&config, 0, sizeof(config));
      if (result == C5_JOIN_OK) {
          jetkvm_board_network_set_wifi_joining(NULL);
-@@ -2049,20 +2266,32 @@ static wifi_network_security_t c5_security(wifi_auth_mode_t authmode)
+@@ -2049,20 +2295,32 @@ static wifi_network_security_t c5_security(wifi_auth_mode_t authmode)
   * result would end this wait with a partial list. Setup started from the
   * menu also stops it, so the device leaves for setup at once, and so does a
   * start of access point mode. `config` selects what to scan (NULL: every
@@ -1119,7 +1165,7 @@ index fb0cfa3..875649b 100644
          return error;
      }
      uint32_t wake = C5_NOTIFY_SCAN_DONE | C5_NOTIFY_SETUP_START | C5_NOTIFY_AP_START |
-@@ -2087,6 +2316,7 @@ static esp_err_t c5_scan_start_and_wait(const wifi_scan_config_t *config, bool s
+@@ -2087,6 +2345,7 @@ static esp_err_t c5_scan_start_and_wait(const wifi_scan_config_t *config, bool s
              error = ESP_ERR_NOT_FINISHED;
          }
      }
@@ -1127,7 +1173,7 @@ index fb0cfa3..875649b 100644
      c5_conn_clear(C5_NOTIFY_SCAN_DONE | C5_NOTIFY_BLE_CENTRAL);
      return error;
  }
-@@ -2164,6 +2394,7 @@ static size_t c5_ask_hidden(const wifi_network_list_t *snapshot, wifi_network_se
+@@ -2164,6 +2423,7 @@ static size_t c5_ask_hidden(const wifi_network_list_t *snapshot, wifi_network_se
          /* The scan failed, or a phone connected for setup and needs the radio. */
          if (error != ESP_OK) break;
      }
@@ -1135,7 +1181,7 @@ index fb0cfa3..875649b 100644
      free(records);
      return found;
  }
-@@ -2200,7 +2431,6 @@ static size_t c5_scan(wifi_network_list_t *snapshot, wifi_network_candidate_t *c
+@@ -2200,7 +2460,6 @@ static size_t c5_scan(wifi_network_list_t *snapshot, wifi_network_candidate_t *c
      /* Online, the scan also lists hidden APs (with an empty name), so it
       * shows whether the joined AP sends its network's name. */
      const wifi_scan_config_t with_hidden = {.show_hidden = true};
@@ -1143,7 +1189,7 @@ index fb0cfa3..875649b 100644
      esp_err_t error = cache ? c5_scan_start_and_wait(online ? &with_hidden : NULL, stop_for_phone)
                              : ESP_ERR_NO_MEM;
      if (error == ESP_OK) {
-@@ -2508,7 +2738,7 @@ static esp_err_t c5_prov_start(void)
+@@ -2508,7 +2767,7 @@ static esp_err_t c5_prov_start(void)
      if (error != ESP_OK) {
          /* Deinit also stops a service that started. */
          if (network_prov_mgr_deinit() == ESP_OK) s_provisioning_manager_initialized = false;
@@ -1152,7 +1198,7 @@ index fb0cfa3..875649b 100644
          jetkvm_board_network_set_wifi_setup(false, NULL);
      }
      return error;
-@@ -2609,7 +2839,8 @@ static c5_conn_state_t c5_conn_connected(wifi_saved_network_t *current)
+@@ -2609,7 +2868,8 @@ static c5_conn_state_t c5_conn_connected(wifi_saved_network_t *current)
      }
      if (__atomic_load_n(&s_station_connected, __ATOMIC_ACQUIRE)) {
          uint32_t bits = c5_conn_wait(C5_NOTIFY_DISCONNECTED | C5_NOTIFY_RESCAN |
@@ -1162,7 +1208,7 @@ index fb0cfa3..875649b 100644
                                       s_conn_hidden_checks > 0U ? C5_OFFLINE_RESCAN_MS : UINT32_MAX);
          if (bits == 0U) s_conn_hidden_check_due = true;
          if ((bits & C5_NOTIFY_COMMANDS) != 0U) {
-@@ -2622,7 +2853,10 @@ static c5_conn_state_t c5_conn_connected(wifi_saved_network_t *current)
+@@ -2622,7 +2882,10 @@ static c5_conn_state_t c5_conn_connected(wifi_saved_network_t *current)
              c5_conn_disconnect();
              return C5_CONN_SCAN;
          }
@@ -1174,7 +1220,7 @@ index fb0cfa3..875649b 100644
              c5_conn_clear(C5_NOTIFY_SCAN_REQUEST);
              wifi_network_list_t snapshot;
              wifi_network_candidate_t candidates[WIFI_NETWORK_LIST_MAX];
-@@ -3096,7 +3330,6 @@ static uint8_t c5_ap_survey(void)
+@@ -3096,7 +3359,6 @@ static uint8_t c5_ap_survey(void)
      wifi_access_point_neighbor_t *neighbors = NULL;
      uint16_t count = 0;
  
@@ -1182,7 +1228,7 @@ index fb0cfa3..875649b 100644
      esp_err_t error = c5_scan_start_and_wait(&config, false);
      if (error == ESP_OK) error = esp_wifi_scan_get_ap_num(&count);
      if (error == ESP_OK) {
-@@ -3599,6 +3832,10 @@ static esp_err_t c5_wifi_start_impl(void)
+@@ -3599,6 +3861,10 @@ static esp_err_t c5_wifi_start_impl(void)
          goto cleanup;
      }
  
@@ -1193,7 +1239,7 @@ index fb0cfa3..875649b 100644
      /* The task scans, joins the strongest saved network and starts BLE
       * setup when none connects. An empty list goes straight to BLE setup.
       * Its stack is in LP (RTC) RAM, which is slow but stays usable while an
-@@ -3623,7 +3860,7 @@ cleanup:
+@@ -3623,7 +3889,7 @@ cleanup:
          s_provisioning_manager_initialized = false;
      }
      s_provisioning_active = false;
@@ -1741,10 +1787,10 @@ index c504728..14f6e91 100644
  static uint32_t last_wait_ms;
  static uint32_t wait_bits;
 diff --git a/components/jetkvm_c5_wifi/tests/test_link_details_refresh.py b/components/jetkvm_c5_wifi/tests/test_link_details_refresh.py
-index b1e6724..16a5167 100644
+index b1e6724..420a7cd 100644
 --- a/components/jetkvm_c5_wifi/tests/test_link_details_refresh.py
 +++ b/components/jetkvm_c5_wifi/tests/test_link_details_refresh.py
-@@ -34,6 +34,8 @@ typedef int BaseType_t;
+@@ -34,13 +34,17 @@ typedef int BaseType_t;
  typedef uint32_t TickType_t;
  typedef void *TaskHandle_t;
  #define ESP_OK 0
@@ -1753,7 +1799,16 @@ index b1e6724..16a5167 100644
  #define pdPASS 1
  #define pdTRUE 1
  #define tskIDLE_PRIORITY 0
-@@ -53,10 +55,13 @@ static int s_settings_lock;
++#define configMAX_PRIORITIES 25
+ #define MALLOC_CAP_SPIRAM 1
+ #define MALLOC_CAP_8BIT 2
+ #define C5_STATUS_TASK_STACK_BYTES 4096
+ #define C5_STATUS_TASK_CORE 0
++#define C5_GUARD_TASK_STACK_BYTES 4096
+ #define pdMS_TO_TICKS(ms) ((TickType_t)((ms) / 10U))
+ #define portENTER_CRITICAL(x) ((void)(x))
+ #define portEXIT_CRITICAL(x) ((void)(x))
+@@ -53,10 +57,13 @@ static int s_settings_lock;
  static bool s_scan_active, s_station_connected = true, s_link_details_paused;
  static TaskHandle_t s_status_task;
  static int task_object;
@@ -1768,7 +1823,7 @@ index b1e6724..16a5167 100644
  static jmp_buf stop;
  static void log_off(const char *tag, const char *format, ...) {(void)tag;(void)format;}
  static esp_err_t esp_wifi_sta_get_ap_info(wifi_ap_record_t *ap)
-@@ -65,7 +70,7 @@ static esp_err_t esp_wifi_sta_get_ap_info(wifi_ap_record_t *ap)
+@@ -65,7 +72,7 @@ static esp_err_t esp_wifi_sta_get_ap_info(wifi_ap_record_t *ap)
      memset(ap, 0, sizeof(*ap));
      ap->primary = 36;
      ap->rssi = -50;
@@ -1777,7 +1832,7 @@ index b1e6724..16a5167 100644
  }
  static esp_err_t esp_wifi_get_max_tx_power(int8_t *power) {*power = 0;return ESP_OK;}
  static const char *esp_err_to_name(esp_err_t e) {(void)e;return "ok";}
-@@ -84,8 +89,9 @@ static uint32_t ulTaskNotifyTake(BaseType_t clear, TickType_t timeout)
+@@ -84,8 +91,9 @@ static uint32_t ulTaskNotifyTake(BaseType_t clear, TickType_t timeout)
      last_clear = (uint32_t)clear;
      last_timeout = timeout;
      if (++waits == waits_before_stop) longjmp(stop, 1);
@@ -1788,15 +1843,52 @@ index b1e6724..16a5167 100644
  static BaseType_t xTaskCreatePinnedToCoreWithCaps(void (*code)(void *), const char *name,
                                                    uint32_t stack, void *argument,
                                                    uint32_t priority, TaskHandle_t *handle,
-@@ -97,6 +103,7 @@ static BaseType_t xTaskCreatePinnedToCoreWithCaps(void (*code)(void *), const ch
+@@ -97,6 +105,32 @@ static BaseType_t xTaskCreatePinnedToCoreWithCaps(void (*code)(void *), const ch
      *handle = &task_object;
      return pdPASS;
  }
-+static void esp_system_abort(const char *why) {(void)why; ++restarts;}
++static int guards;
++static uint32_t guard_priority;
++static BaseType_t xTaskCreateWithCaps(void (*code)(void *), const char *name, uint32_t stack, void *argument,
++                                      uint32_t priority, TaskHandle_t *handle, uint32_t caps)
++{
++    (void)code; (void)name; (void)stack; (void)argument; (void)handle; (void)caps;
++    ++guards;
++    guard_priority = priority;
++    return pdPASS;
++}
++static uint32_t s_status_rounds;
++static int naps, naps_before_stop, task_alive_until, task_every = 1;
++static jmp_buf restarted;
++static void vTaskDelay(TickType_t ticks)
++{
++    assert(ticks == pdMS_TO_TICKS(10000U));
++    if (naps < task_alive_until && naps % task_every == 0) ++s_status_rounds;
++    if (++naps == naps_before_stop) longjmp(stop, 1);
++}
++static bool guarding;
++static void esp_system_abort(const char *why)
++{
++    (void)why;
++    ++restarts;
++    if (guarding) longjmp(restarted, 1);
++}
  static void c5_refresh_link_details_soon(void);
  '''
  
-@@ -129,14 +136,37 @@ int main(void)
+@@ -108,8 +142,10 @@ int main(void)
+ 
+     c5_start_or_wake_status_task();
+     assert(creations == 1 && wakes == 0);
++    /* The driver of the radio chip runs with priority 23 and must not be able to keep the guard from running. */
++    assert(guards == 1 && guard_priority == configMAX_PRIORITIES - 1);
+     c5_start_or_wake_status_task();
+-    assert(creations == 1 && wakes == 1);
++    assert(creations == 1 && wakes == 1 && guards == 1);
+ 
+     c5_refresh_link_details();
+     assert(reads == 1 && details == 1);
+@@ -129,16 +165,64 @@ int main(void)
      assert(waits == 3 && reads == 3);
      assert(last_clear == pdTRUE);
      assert(last_timeout == pdMS_TO_TICKS(10000U));
@@ -1821,6 +1913,29 @@ index b1e6724..16a5167 100644
 +    assert(restarts == 0);
 +    c5_refresh_link_details();
 +    assert(restarts == 1);
++
++    /* Each round of the task counts, also a paused one. The third is cut off here. */
++    s_link_details_paused = true;
++    s_status_rounds = 0;
++    waits = 0;
++    if (setjmp(stop) == 0) c5_status_task(NULL);
++    assert(waits == 3 && s_status_rounds == 2);
++
++    /* The guard leaves a task alone that goes on, and restarts the KVM 3 minutes after its last round. */
++    guarding = true;
++    restarts = 0;
++    task_alive_until = naps_before_stop = 1000;
++    if (setjmp(stop) == 0 && setjmp(restarted) == 0) c5_guard_task(NULL);
++    assert(naps == 1000 && restarts == 0);
++    naps = 0;
++    task_every = 17; /* slow, but it goes on */
++    if (setjmp(stop) == 0 && setjmp(restarted) == 0) c5_guard_task(NULL);
++    assert(naps == 1000 && restarts == 0);
++    task_every = 1;
++    naps = naps_before_stop = 0;
++    task_alive_until = 7;
++    if (setjmp(restarted) == 0) c5_guard_task(NULL);
++    assert(restarts == 1 && naps == 7 + 18);
      return 0;
  }
  '''
@@ -1828,12 +1943,16 @@ index b1e6724..16a5167 100644
  program = (stub
             + define('C5_STATUS_UPDATE_MS')
 +           + define('C5_SILENT_ANSWERS_MAX')
++           + define('C5_GUARD_ROUNDS_MAX')
             + function('static void c5_refresh_link_details_soon(void)')
             + function('void jetkvm_c5_wifi_pause_link_details(bool paused)')
 +           + function('static void c5_watch_radio_chip(esp_err_t answer)')
             + function('static void c5_refresh_link_details(void)')
             + function('static void c5_status_task(void *argument)')
++           + function('static void c5_guard_task(void *argument)')
             + function('static void c5_start_or_wake_status_task(void)')
+            + test)
+ with tempfile.TemporaryDirectory() as directory:
 diff --git a/components/jetkvm_c5_wifi/tests/test_link_watch.py b/components/jetkvm_c5_wifi/tests/test_link_watch.py
 new file mode 100644
 index 0000000..99a182b
