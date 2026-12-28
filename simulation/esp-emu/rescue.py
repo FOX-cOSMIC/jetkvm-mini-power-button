@@ -10,7 +10,7 @@ from pairing import BUSY
 
 STATUS = re.compile(r'presses=(?P<presses>\d+) state=(?P<state>idle|pressing|searching|pairing|no-button) '
                     r'last=(?P<last>pressed|not-pressed|unclear|refused|none) picture=(?P<picture>yes|no) usb=(?P<usb>[a-z-]+)'
-                    r'(?: ago=(?P<ago>\d+|none))?')
+                    r'(?: ago=(?P<ago>\d+|none))?(?: action=(?P<action>press|force_off|none))?')
 SHORT, LONG = PRESS_MS['power-short'], PRESS_MS['power-long']
 
 
@@ -241,7 +241,7 @@ async def mcp_press(w):
         slowest = max(slowest, time.monotonic() - start)
         expect('answer', (word, 'state=pressing' in text), ('started', True))
         view = await agent.settled()
-        expect(action, (view['presses'], view['state'], view['last']), (number + 1, 'idle', 'pressed'))
+        expect(action, (view['presses'], view['state'], view['last'], view['action']), (number + 1, 'idle', 'pressed', action))
     expect('presses', await w.lengths(), [[SHORT, LONG, SHORT]])
     expect(f'an answer after {slowest:.1f} s', slowest < 3, True)
     return slowest
@@ -277,7 +277,7 @@ async def mcp_wait(w):
     await kvm.plug(True)
     while (view := await agent.status())['usb'] != 'configured':
         await asyncio.sleep(0.2)
-    expect('no press yet', view['ago'], 'none')
+    expect('no press yet', (view['ago'], view['action']), ('none', 'none'))
     await waited(0, 3, wait=0)
     await waited(18, 25, wait=20)
     async def computer_off():

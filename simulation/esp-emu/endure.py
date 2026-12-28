@@ -201,8 +201,9 @@ async def fifty_days(w):
         view = await kvm.idle(130)
         expect('found', board.id in [one['id'] for one in view['found']], True)
     elif doing == 'pressing':
-        expect('press', (await agent.press('force_off'))['last'], 'pressed')
-        presses.append(LONG)
+        while not presses or max(map(overflow, chips)) > time.monotonic():
+            expect('press', (await agent.press('force_off'))['last'], 'pressed')
+            presses.append(LONG)
     elif doing == 'without Wi-Fi':
         await network.gone(kvm)
         await asyncio.sleep(max(0, max(map(overflow, chips)) + 10 - time.monotonic()))
@@ -210,8 +211,12 @@ async def fifty_days(w):
     else:
         await until(lambda: max(map(overflow, chips)) + 10)
     ended = time.monotonic()
-    during = [name for name in chips if began < overflow(name) < ended]
-    expect(f'the Mini\'s clock overflowed meanwhile: {during}', 'Mini' in during, True)
+    spans = [(began, ended)]
+    if doing == 'pressing':  # with the relay closed
+        closed, opened = ([at for at, text in board.log if f'@RELAY {level}' in text and at > began] for level in (1, 0))
+        spans = list(zip(closed, opened))
+    during = [name for name in chips if any(start < overflow(name) < end for start, end in spans)]
+    expect(f'overflowed meanwhile: {during}', len(during) >= (1 if doing == 'pressing' else 3), True)
     await until(lambda: max(map(overflow, chips)))
     await network.still_presses(w, kvm, presses)
     expect('seconds since', int((await agent.status())['ago'] or 0) < 30, True)

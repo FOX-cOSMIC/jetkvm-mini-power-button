@@ -67,33 +67,36 @@ class Pins(Device):
 
 
 class UsbCable(Device):
-    """The computer's end of the USB cable. It holds the port from its first moment on, which resets the bus, and
-    sets the Mini up as a USB device only when the computer is on. The emulator cannot take the 5 V away."""
+    """The computer's end of the USB cable. It sets the Mini up as a USB device when the computer switches on, and takes
+    that back when it switches off, because the emulator cannot take the 5 V away. It keeps the port all the time: the
+    emulator's own computer would take it at once, without the pauses of a real one, and after one of about 40 times
+    the Mini's port does not answer any more."""
+    ADDRESS, CONFIGURATION = 5, 9  # the numbers of these requests
+
     def __init__(self, on):
         super().__init__(None)
-        self.on, self.there, self.tries = on, False, 0
+        self.on, self.there, self.addressed = on, False, False
 
     def claims(self):
         return [wire.usb_host_claim(0)]
 
     def usb_link(self, attached, speed):
-        self.there = attached
-        self.set_up()
+        self.there, self.addressed = attached, False
+        if self.on:
+            self.set_up()
 
     def set_up(self):
-        if self.on and self.there:
-            self.request(5)
+        if self.there:
+            self.request(self.CONFIGURATION if self.addressed else self.ADDRESS)
 
     def request(self, number):
-        """SET_ADDRESS or SET_CONFIGURATION, both with 1. Its result comes to usb_result."""
-        self.bus.usb_transfer(number, 0, setup=struct.pack('<BBHHH', 0, number, 1, 0, 0), timeout_us=1_000_000)
+        value = 1 if number == self.ADDRESS else int(self.on)
+        self.bus.usb_transfer(number, 0, setup=struct.pack('<BBHHH', 0, number, value, 0, 0), timeout_us=1_000_000)
 
     def usb_result(self, number, status, data, sent):
-        if status == 'ok' and number == 5:
-            self.request(9)
-        elif status != 'ok' and self.tries < 3:
-            self.tries += 1
-            self.request(number)
+        if status == 'ok' and number == self.ADDRESS:
+            self.addressed = True
+            self.request(self.CONFIGURATION)
 
 
 def leave(session):
@@ -365,17 +368,12 @@ class RealMini(RadioChip, Kvm):
 
     async def plug(self, on):
         """The computer at the USB cable switches on or off."""
-        if on and self.usb:
-            cable = self.usb.devices[0]
-            cable.on = True
-            return cable.set_up()
         if self.usb:
-            # As soon as the port is free the emulator's own computer takes it. Interrupted in the middle of its first
-            # questions, the emulated port never answers again.
-            seen = len(self.log)
-            leave(self.usb)
-            await self.says('USB Emulation Device" configured', seen, 10)
-        self.usb = await self.p4.join(self.cosim[1], UsbCable(on))
+            cable = self.usb.devices[0]
+            cable.on = on
+            cable.set_up()
+        else:
+            self.usb = await self.p4.join(self.cosim[1], UsbCable(on))
 
     async def online(self, seen, seconds):
         # Without an address in time, the Mini starts its own Wi-Fi setup over Bluetooth and tries again later.
