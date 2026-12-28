@@ -1,5 +1,5 @@
 #!/bin/bash
-# usage: pairing_groups.sh <group>; one to four minutes each, about 20 emulated chips at most
+# usage: pairing_groups.sh <group>; one to six minutes each, about 20 emulated chips at most
 # Results: run/pairing_<scenario>.txt; the log of a failed trial: run/fail_<scenario>_<number>.log
 cd "$(dirname "$0")" || exit 1
 export PB_WORK=${PB_WORK:-$(cd .. && pwd)/.work}; R=$PB_WORK/run; files=()

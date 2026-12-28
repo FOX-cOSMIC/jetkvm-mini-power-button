@@ -1,11 +1,21 @@
 # Test results
 
-All of this ran in simulations on a Mac on 2026-12-27. **Nothing has run on real hardware yet.** The numbers are the trials of the last full run, with the firmware of commit `96a4da1`. After it, only tests were corrected, no firmware. What that changed ran again: `finger_odd` and its group, the search through every combination of faults, and one deliberate mistake. Earlier runs, which found the faults that are now fixed, are not counted.
+All of this ran in simulations on a Mac on 2026-12-27. **Nothing has run on real hardware yet.** The numbers come from the last full run, with the firmware of commit `96a4da1`. After it, only tests and texts were corrected, no firmware.
 
-A trial counts as passed only if everything in it was right: what the KVM said, how often the button was pressed and for how long, and that the next press works. An emulated chip sometimes stands still as a whole. Such a trial is repeated, and only if nothing else in it was wrong; the tables say how often. If more than a tenth had to be repeated, the run would count as failed.
+In that run, 1 of the 680 pairing trials failed (`finger_odd`), and 1 of the 18 programs of `simulation/mistakes.py` did not give the wanted result. Both were faults of the tests: the simulated Bot noticed a broken link too late, and `mistakes.py` looked for words that the test no longer prints. After the correction, `finger_odd` and its group, that mistake, one new mistake and the search through every combination of faults ran again. The tables show these runs. Earlier runs, which found the faults that are now fixed, are not counted.
+
+A trial counts as passed only if everything in it was right: what the KVM said, how often the button was pressed and for how long, and, where the scenario goes on, that the next press works. An honest "not reached" or "not pressed" is right, too; the notes below the tables say how often that happened. An emulated chip sometimes stands still as a whole. Such a trial is repeated, and only if nothing else in it was wrong; the tables say how often. If more than a tenth had to be repeated, the run would count as failed.
 
 - **Bad radio**: the relay board's program and the KVM's Bluetooth part on emulated ESP32-C3 chips, with a radio in between that loses packets.
 - **Complete firmware**: the unchanged images of the relay board and of the Mini W with its radio chip in Espressif's emulator, with an emulated Wi-Fi.
+
+Three kinds of radio appear by name. The scenarios without one of these names are about something else: apart from what their row describes, at most 30 % of the packets were lost.
+
+| | Packets lost | The radio is away, as if for Wi-Fi |
+|---|---|---|
+| quiet | 2 to 5 % | never |
+| busy | half | 0.4 s, about every 3 s |
+| very bad | 70 % | 0.4 s, about every 3 s |
 
 | | Passed | Repeated because an emulator stood still |
 |---|---|---|
@@ -21,17 +31,21 @@ A trial counts as passed only if everything in it was right: what the KVM said, 
 | What happens | Bad radio | Complete firmware |
 |---|---|---|
 | relay board, quiet radio (`relay_quiet`) | 12 of 12 | 6 of 6 |
-| relay board, video over Wi-Fi: 10 % of the packets lost, the radio away again and again (`relay_busy`) | 12 of 12 |  |
-| relay board, half of the packets lost (`relay_poor`) | 10 of 10 | 6 of 6 |
+| relay board, busy radio (`relay_busy`) | 12 of 12 |  |
+| relay board, very bad radio (`relay_poor`) | 10 of 10 | 6 of 6 |
 | force off, and the link breaks in the middle (`relay_long`) | 4 of 4 |  |
-| Bot, random address (`finger_random`) | 10 of 10 | 6 of 6 |
-| Bot, fixed address (`finger_public`) | 10 of 10 |  |
+| Bot, random address, busy radio (`finger_random`) | 10 of 10 | 6 of 6 |
+| Bot, fixed address, busy radio (`finger_public`) | 10 of 10 |  |
 | Bot that uses the older company number (`finger_old_id`) | 4 of 4 |  |
-| the button on the board: 2.5 s, 3 s, held for long; the light (`hold_button`) | 4 of 4 |  |
-| the same KVM ten times in a row, all memory comes back (`many_times`) | 3 of 3 | 8 of 8 |
+| the button on the board: 2.5 s, 3.3 s, held for long; the light (`hold_button`) | 4 of 4 |  |
+| the same KVM ten times in a row (`many_times`) | 3 of 3 | 8 of 8 |
 | after the Mini has set up its Wi-Fi over Bluetooth (`after_wifi_setup`) | 4 of 4 |  |
 | the search and the window end by themselves (`time_limits`) | 2 of 2 |  |
 | two phones tap at once (`double_tap`) | 2 of 2 |  |
+
+**With half of the packets or more lost, pairing did not always work at once.** In the simulation with the bad radio, the first try ended with "not reached" in 1 of 10 trials of `relay_poor`, 2 of 10 of `finger_random` and 2 of 10 of `finger_public`. The second try worked every time, with a radio that was quiet again. With the complete firmware, it did not happen in 12 trials. The trials that needed a second try count as passed, because the KVM told the truth and nothing was left half done. If this happens to you, bring the devices closer together or try again later.
+
+`many_times` measures the memory only with the bad radio: less than 500 bytes may be missing after ten rounds.
 
 ### A break or a power cut at a bad moment
 
@@ -47,6 +61,8 @@ A trial counts as passed only if everything in it was right: what the KVM said, 
 | the same board again, and its yes gets lost until the KVM gives up (`pair_again`) | 6 of 6 | 3 of 3 |
 | the relay board comes back after another button had its place (`take_back`) | 4 of 4 | 4 of 4 |
 | pairing again fails half way: the old button still works (`pair_new_fails`) | 5 of 5 |  |
+
+After a power cut during pairing, somebody usually has to pair again: with the bad radio in 12 of 12 trials of `power_during` and 10 of 12 of `power_exact`, with the complete firmware in 4 of 4 and 1 of 6. The second try worked every time. If the KVM had already said "paired", the next press worked without it.
 
 ### Neighbours and strangers
 
@@ -83,6 +99,8 @@ A trial counts as passed only if everything in it was right: what the KVM said, 
 | the same for pairing (`board_event_lost_pairing`) | 85 of 85 |  |
 | up to ten packets in a row are lost (`many_lost`) | 24 of 24 |  |
 
+Passed means here that the KVM said what really happened, and that everything worked again afterwards. In `many_lost`, that was "not pressed" 21 times, "pressed" 2 times and "unclear" once.
+
 ### A Bot that is not as it should be
 
 | What happens | Bad radio | Complete firmware |
@@ -100,33 +118,35 @@ A trial counts as passed only if everything in it was right: what the KVM said, 
 | the Mini loses power right after a press or in the middle of a long one (`restart_at_press`) | 4 of 4 |
 | the radio chip alone loses power: idle, in a search, in a press, before the first address (`radio_chip_dies`) | 8 of 8 |
 | the radio chip starts ten minutes late (`radio_chip_late`) | 1 of 1 |
-| 60 presses in a row, all memory comes back (`endurance`) | 4 of 4 |
+| 60 presses in a row (`endurance`) | 4 of 4 |
+
+After the 60 presses of `endurance`, the Mini and the board each had 132 bytes less free memory than at the start, in every trial.
 
 ## Pressing
 
 Each pair of devices is paired first and then pressed several times. "Unclear" and "not pressed" are allowed when the radio is bad, but they have to be true.
 
-| What happens | Presses | "pressed" | "unclear" | "not pressed" | Seconds, mean and longest |
+| What happens | Presses | "pressed" | "unclear" | "not pressed" | Seconds until the result, mean and longest |
 |---|---|---|---|---|---|
 | quiet radio (`quiet`) | 140 | 140 |  |  | 1.9, 2.5 |
-| video over Wi-Fi: 10 % lost, the radio away again and again (`video`) | 60 | 60 |  |  | 6.8, 18.6 |
-| half of the packets lost, the radio away for longer (`poor`) | 50 | 42 | 1 | 7 | 21.1, 38.4 |
-| the radio away for 5 s every 6 s (`dropouts`) | 60 | 60 |  |  | 8.4, 32.9 |
+| busy radio (`video`) | 60 | 60 |  |  | 6.8, 18.6 |
+| very bad radio (`poor`) | 50 | 42 | 1 | 7 | 24.8, 47.9 |
+| 30 % of the packets lost, and the radio is away for 5 s, then back for about 6 s (`dropouts`) | 60 | 60 |  |  | 8.4, 32.9 |
 | the link breaks right after the command (`cut`) | 60 | 60 |  |  | 8.5, 10.4 |
 | the same with force off (`cut_long`) | 30 | 30 |  |  | 12.7, 14.3 |
-| force off with video (`long`) | 30 | 30 |  |  | 17.0, 22.8 |
-| the board loses power in the middle of force off (`power_cut`) | 24 |  | 24 |  |  |
-| the board has no power (`board_off`) | 4 |  |  | 4 |  |
-| bad radio, and the KVM's radio chip refuses to break off (`stubborn_relay`) | 40 | 35 |  | 5 | 20.0, 39.7 |
+| force off, busy radio (`long`) | 30 | 30 |  |  | 17.0, 22.8 |
+| the board loses power in the middle of force off (`power_cut`) | 24 |  | 24 |  | 10.3, 16.9 |
+| the board has no power (`board_off`) | 4 |  |  | 4 | 42.5, 42.5 |
+| very bad radio, and the KVM's radio chip refuses to break off (`stubborn_relay`) | 40 | 35 |  | 5 | 22.6, 41.7 |
 | Bot, quiet radio (`finger_quiet`) | 75 | 75 |  |  | 3.9, 7.7 |
-| Bot with video (`finger`) | 60 | 54 |  | 6 | 23.4, 45.7 |
-| Bot, force off with video (`finger_long`) | 40 | 34 |  | 6 | 47.1, 71.6 |
-| Bot, the link breaks right after the command (`finger_cut`) | 50 |  | 50 |  |  |
-| Bot with video, and the KVM's radio chip refuses to break off (`stubborn`) | 60 | 54 |  | 6 | 19.8, 50.0 |
+| Bot, busy radio (`finger`) | 60 | 54 |  | 6 | 25.4, 45.7 |
+| Bot, force off, busy radio (`finger_long`) | 40 | 34 |  | 6 | 48.1, 71.6 |
+| Bot, the link breaks right after the command (`finger_cut`) | 50 |  | 50 |  | 7.8, 18.5 |
+| Bot, busy radio, and the KVM's radio chip refuses to break off (`stubborn`) | 60 | 54 |  | 6 | 22.3, 50.0 |
 
 ### Strangers
 
-A device that knows the board but not its key sends it commands: a wrong key, random data, a recorded command once more, a command that got lost and is sent later. 11 of 11 checks passed: the relay moved only for the real KVM, and at most once for a command.
+11 of 11 checks passed. Four of them are attacks by a device that knows the board but not its key: a wrong key, random data, a recorded command once more, and a command that got lost and is sent later. The relay did not move for any of them. The others make sure that valid commands still work, and that the board refuses wrong lengths. The test itself plays the KVM here.
 
 ## Every combination of faults
 
@@ -154,11 +174,11 @@ A device that knows the board but not its key sends it commands: a wrong key, ra
 | to another board and back | 2 | 27,706 |
 | two presses | 3 | 2,631,949 |
 
-19 scenarios with 14,089,157 runs: no tap pressed twice, and "pressed" and "not pressed" were always true.
+19 scenarios with 14,089,157 runs: no tap pressed twice, and "pressed" and "not pressed" were always true, with one exception that the search allows: if the KVM cannot save the result of a press and restarts before the panel has heard anything, it no longer knows about that press, and the panel can say that nothing was pressed.
 
 It then puts 49 deliberate mistakes into the firmware, one at a time, and has to notice each of them. It did. For the flash it cut the power at 43,156 different moments: without the correction for ESP-IDF, 382 of them lost something, with it none.
 
-`simulation/mistakes.py` does the same with the emulated chips: all 16 were noticed, and 3 further programs with shortened waits passed as they should.
+`simulation/mistakes.py` does the same with the emulated chips: all 16 were noticed. 3 further programs passed as they should: two with shortened waits, and one whose press hangs, so that the second timer has to open the relay.
 
 ## The panel on a phone
 
@@ -179,6 +199,7 @@ With the complete firmware ran checks 1, 3, 5, 15, 16, 23, 24, 28 and 31, check 
 - How much memory the radio chip has left. Only the Mini's main chip and the relay board were measured.
 - Whether a real SwitchBot Bot answers as the simulated one does. That one was built from SwitchBot's own description, the pySwitchbot library and published logs. How often a real Bot shows itself is a guess, and so is whether it still answers right after holding for 11 seconds.
 - Whether the Bot's arm is strong enough and stays where it was stuck, and whether the relay's contact works at the tiny current of a power button.
+- The simulation with the bad radio differs from the devices in two ways. Its chips have one processor core, the Mini's main chip has two. And the relay board gets a radio chip of its own there, on a serial line, while the real one has its radio inside the same chip. The complete firmware has neither difference.
 - What the relay does in the first moments after the board gets power, before its program runs.
 - The long waits ran shortened in the simulation with the bad radio: a day, ten minutes and five minutes became about a minute or less. Only the search through all faults and the test with the late radio chip used the real times.
 - How often a press fails where you live. The results show that no failure in them led to a wrong answer or a second press.

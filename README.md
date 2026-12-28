@@ -23,7 +23,7 @@ One KVM presses one button.
 ## Connect the relay
 
 1. Computer off and unplugged. Find the two pins for the power button on the mainboard, usually marked `PWR_SW`.
-2. Put the relay's **COM** and **NO** on these two pins, never **NC**: that contact is closed while the relay rests, and the computer would see a button that is held all the time. The case's own button can stay connected beside it.
+2. Put the relay's **COM** and **NO** on these two pins, never **NC**: that contact is closed while the relay rests, and the computer would see a button that is held all the time. Some shops call the contacts COM, ON and OFF; use ON then, never OFF. Measure before you connect a computer: with the board powered and at rest, the two contacts you use must not be connected. The case's own button can stay connected beside it.
 3. Give the board its own supply, not a USB port of a computer: a program there could put it into download mode. Plug it in first and hold its button only afterwards: held while you plug it in, the same button starts the download mode.
 
 ## Pair
@@ -65,7 +65,7 @@ Flash the Mini as JetKVM describes it, from `.work/mini/build-wifi`.
 2. It reads the state of the board and sends the command with a press number and a signature. A random number of this connection goes into the signature.
 3. The board stores the press number before it closes the relay. If the same number comes again, the board answers without pressing again.
 4. The board measures the length of the press itself. If the link breaks, the relay still opens on time. A second timer opens it if the program hangs.
-5. The KVM asks until the board says "done". It tries for up to 40 seconds, for a long press 51, and restarts Bluetooth if that hangs.
+5. The KVM asks until the board says "done". It starts new attempts for up to 40 seconds, for a long press 51, and restarts Bluetooth if that hangs. The last attempt can take about 20 seconds more.
 6. The result is "pressed", "not pressed", "unclear" or "refused".
 
 A SwitchBot Bot knows no press numbers. Before every press, the KVM asks the Bot for its hold time. If that is not the right one, the KVM sets it, connects again and asks once more. If the Bot's answer to the press gets lost, the KVM reports "unclear" and repeats nothing. "Pressed" means here that the Bot has accepted the press and, for the long one, that the link held until the end. Nobody can tell whether its arm really hit the button: watch the power light.

@@ -1,5 +1,5 @@
 #!/bin/bash
-# usage: press_groups.sh <group>; two to four minutes each, about 20 emulated chips at most
+# usage: press_groups.sh <group>; two to six minutes each, about 20 emulated chips at most
 # Results: run/press_<scenario>.txt
 cd "$(dirname "$0")" || exit 1
 export PB_WORK=${PB_WORK:-$(cd .. && pwd)/.work}; R=$PB_WORK/run; files=()
