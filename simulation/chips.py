@@ -375,11 +375,18 @@ class Chip:
                 if kind == word:
                     return values, at
 
-    def hold(self, seconds=3.3):
-        """Somebody holds the button on the relay board."""
+    def hold(self, seconds=None):
+        """Somebody holds the button on the relay board: until it blinks, as the README says, or for `seconds`. The board
+        counts its own ticks and falls behind when this computer is busy; `hold_button` checks that 3 s are enough."""
+        opened = lambda: sum('@WINDOW 1' in text for _, text in self.log)
         async def finger():
+            before, start = opened(), time.monotonic()
             self.send('DOWN')
-            await asyncio.sleep(seconds)
+            if seconds:
+                await asyncio.sleep(seconds)
+            else:
+                while opened() == before and time.monotonic() - start < 6:
+                    await asyncio.sleep(0.1)
             self.send('UP')
         self.holding = asyncio.create_task(finger())
         return self.holding
