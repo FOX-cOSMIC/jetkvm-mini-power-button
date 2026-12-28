@@ -3,7 +3,7 @@
 # Fetches what the simulation needs into .work (or $PB_WORK) and builds the simulated programs.
 #   mini      also fetches JetKVM's firmware, puts the power button in and builds it, and the real relay board
 #   esp-emu   also fetches Espressif's emulator and builds the Mini's radio chip program (needs mini)
-# Needs git, cmake, ninja, Python 3.11 or newer and the libraries of QEMU (README); for "mini" Node.js 22.
+# Needs git, curl, cmake, ninja, Python 3.11 or newer and the libraries of QEMU (README); for "mini" Node.js 22.
 # Takes 5 to 15 GB. After an interruption, start it again.
 set -e
 for tool in git curl cmake ninja; do command -v $tool > /dev/null || { echo "$tool is needed"; exit 1; }; done

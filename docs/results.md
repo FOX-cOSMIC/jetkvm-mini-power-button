@@ -45,7 +45,7 @@ Three kinds of radio appear by name. The scenarios without one of these names ar
 
 **With half of the packets or more lost, pairing did not always work at once.** In the simulation with the bad radio, the first try ended with "not reached" in 1 of 10 trials of `relay_poor`, 2 of 10 of `finger_random` and 2 of 10 of `finger_public`. The second try worked every time, with a radio that was quiet again. With the complete firmware, it did not happen in 12 trials. The trials that needed a second try count as passed, because the KVM told the truth and nothing was left half done. If this happens to you, bring the devices closer together or try again later.
 
-`many_times` measures the memory only with the bad radio: less than 500 bytes may be missing after ten rounds.
+`many_times` measures the memory only with the bad radio: less than 500 bytes may go missing between the second and the tenth round.
 
 ### A break or a power cut at a bad moment
 
@@ -99,7 +99,7 @@ After a power cut during pairing, somebody usually has to pair again: with the b
 | the same for pairing (`board_event_lost_pairing`) | 85 of 85 |  |
 | up to ten packets in a row are lost (`many_lost`) | 24 of 24 |  |
 
-Passed means here that the KVM said what really happened, and that everything worked again afterwards. In `many_lost`, that was "not pressed" 21 times, "pressed" 2 times and "unclear" once.
+Passed means here that the KVM said what really happened, and that everything worked again afterwards. In `many_lost`, that was "not pressed" 21 times, "pressed" 2 times and "unclear" once. The press also ended with "not pressed" in 2 of 4 trials of `kvm_radio_hangs`, in all 4 of `kvm_radio_silent`, which took 47 to 106 s, and in 4 of the 5 presses of `little_memory`. There, 4 of 5 searches said that Bluetooth cannot be switched on. With 60 KB of free memory both worked, with 45 KB or less neither did.
 
 ### A Bot that is not as it should be
 
@@ -120,7 +120,7 @@ Passed means here that the KVM said what really happened, and that everything wo
 | the radio chip starts ten minutes late (`radio_chip_late`) | 1 of 1 |
 | 60 presses in a row (`endurance`) | 4 of 4 |
 
-After the 60 presses of `endurance`, the Mini and the board each had 132 bytes less free memory than at the start, in every trial.
+After the 60 presses of `endurance`, the Mini and the board each had 132 bytes less free memory than after the third one, in every trial.
 
 ## Pressing
 
@@ -146,7 +146,7 @@ Each pair of devices is paired first and then pressed several times. "Unclear" a
 
 ### Strangers
 
-11 of 11 checks passed. Four of them are attacks by a device that knows the board but not its key: a wrong key, random data, a recorded command once more, and a command that got lost and is sent later. The relay did not move for any of them. The others make sure that valid commands still work, and that the board refuses wrong lengths. The test itself plays the KVM here.
+11 of 11 checks passed. Four of them are attacks by a device that knows the board but not its key: a wrong key, random data, a recorded command once more, and a command that got lost and is sent later. The relay did not move for any of them. The others make sure that valid commands still work, and that the board refuses wrong lengths, a hold that is too long and a second command right after the first. The test itself plays the KVM here.
 
 ## Every combination of faults
 
