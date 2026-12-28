@@ -75,7 +75,7 @@ def build(names):
     if not os.path.exists(f'{WORK}/idf'):
         sys.exit(f'ESP-IDF is missing in {WORK}: run simulation/setup.sh first')
     # same layout as the repository; the build folders stay, so that only the first build is slow
-    for folder in ('firmware', 'simulation/kvm-sim'):
+    for folder in ('firmware', 'simulation/kvm-sim', 'jetkvm-mini/patches'):
         os.makedirs(f'{NEG}/{folder}', exist_ok=True)
         subprocess.run(['rsync', '-a', '--delete', '--exclude', 'build-sim', f'{REPO}/{folder}/', f'{NEG}/{folder}/'], check=True)
     for path in (BOARD, CLIENT, BUTTON):
