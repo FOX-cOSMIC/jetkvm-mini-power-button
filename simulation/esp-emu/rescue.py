@@ -121,6 +121,7 @@ class Agent:
     """A script with the two tools that an AI agent has."""
     def __init__(self, kvm, role='control'):
         self.kvm, self.role, self.calls = kvm, role, 0
+        self.usb = []  # what power_status said about it, in order
         self.turn = asyncio.Lock()  # the Mini answers one call at a time
 
     async def ask(self, tool, **arguments):
@@ -139,6 +140,7 @@ class Agent:
         match = STATUS.match(text)
         expect(f'power_status: {text!r}', bool(ok and match and text.partition('\n')[2]), True)
         self.accepted(match)
+        self.usb += [match['usb']] if self.usb[-1:] != [match['usb']] else []
         return dict(match.groupdict(), presses=int(match['presses']), text=text)
 
     def accepted(self, match):
@@ -339,4 +341,5 @@ async def rescue(w):
     expect('what happened to the computer', computer.did, ['forced off', 'switched on'])
     expect('the computer', computer.state, 'runs')
     expect('presses', await w.lengths(), [[LONG, SHORT]])
-    return f'{case}: {time.monotonic() - start:.0f} s, {agent.calls} calls, {" ".join(steps)}' + f', {len(taps)} taps' * bool(taps)
+    return (f'{case}: {time.monotonic() - start:.0f} s, {agent.calls} calls, {" ".join(steps)}, '
+            f'USB {" ".join(agent.usb)}' + f', {len(taps)} taps' * bool(taps))

@@ -76,20 +76,23 @@ async def router_away(w):
     def clock(since):
         """What the Mini's own clock says in its log, in seconds."""
         return [int(match[1]) / 1000 for _, text in kvm.log[since:] if (match := re.match(r'[IWE] \((\d+)\)', text))]
-    seen = len(kvm.log)
+    seen, start = len(kvm.log), time.monotonic()
     await gone(kvm)
     lost = clock(seen)[-1]
     if seconds > 60:
         await kvm.says('BLE Wi-Fi provisioning started', seen, 300)
     setup = f', Wi-Fi setup over Bluetooth after {clock(seen)[-1] - lost:.0f} s' if seconds > 60 else ''
-    await kvm.hurry(rate)
-    while clock(seen)[-1] - lost < seconds - 30:  # it says something every 40 seconds at least
-        await asyncio.sleep(1)
-    await kvm.hurry()
+    if rate:
+        await kvm.hurry(rate)
+        while clock(seen)[-1] - lost < seconds:
+            await asyncio.sleep(1)
+        await kvm.hurry()
+    else:
+        await asyncio.sleep(max(0, start + seconds - time.monotonic()))
     searches, away = count(kvm, 'Wi-Fi scan done', seen), clock(seen)[-1] - lost
     took = await back(kvm)
     await still_presses(w, kvm)
-    return f'away for {away:.0f} s, {searches} searches{setup}, back after {took:.0f} s'
+    return f'{seconds} s, {away:.0f} s without Wi-Fi by its own clock, {searches} searches{setup}, back after {took:.0f} s'
 
 
 async def router_late(w):
@@ -160,15 +163,17 @@ async def short_failures(w):
 # ---- 10: Wi-Fi and Bluetooth take turns --------------------------------------------
 async def wifi_and_press(w):
     """The router goes away in a long press; or a search for networks runs when the press begins."""
-    kvm, board = await ready(w)
-    during = w.number % 2 == 0
+    kvm, _ = await ready(w)
+    during, ms = w.number % 2 == 0, (11000, 500)[w.number % 2]
     seen = len(kvm.log)
     if during:
         w.weather(loss=0.5)  # or the press could be over before the Mini notices, which takes about ten seconds
         expect('answer', await kvm.ask('PRESS power-long'), 'ok')
         await kvm.router('away')
         await kvm.says('press result=', seen, 200)
+        w.weather()
         await asyncio.sleep(15)
+        expect('router missed', count(kvm, 'Wi-Fi disconnected', seen) > 0, True)
     else:
         expect('search', 'error' in await asyncio.to_thread(kvm.call, 'scanWifiNetworks', refresh=True), False)
         await kvm.says('RPC Req [0x11e] received', seen, 20)
@@ -176,15 +181,16 @@ async def wifi_and_press(w):
         expect('answer', await kvm.ask('PRESS power-short'), 'ok')
         expect('the search still ran', count(kvm, 'Wi-Fi scan done', seen), 0)
         await kvm.says('press result=', seen, 200)
-    lost = count(kvm, 'Wi-Fi disconnected', seen)
-    took = await back(kvm) if during else 0
-    view = await kvm.idle()
-    expect('press', view['lastPress'], 'pressed')
-    expect('presses', (await w.lengths())[0], [11000 if during else 500])
+        # In the emulator nothing arrives any more after a search on a working connection, with JetKVM's own program too,
+        # and often the radio chip never notices. So the router starts again, which it does notice.
+        await kvm.router('away')
+        await kvm.says('Wi-Fi disconnected', seen, 120)
+    took = await back(kvm)
+    expect('press', (await kvm.idle())['lastPress'], 'pressed')
+    expect('presses', (await w.lengths())[0], [ms])
     expect('Wi-Fi searches and joins while the button used Bluetooth', clashes(kvm, seen), [])
-    w.weather()
-    await still_presses(w, kvm, [11000 if during else 500])
-    return f'router away in a long press, {lost} times noticed, back after {took:.0f} s' if during else 'press in a search'
+    await still_presses(w, kvm, [ms])
+    return f'router away in a long press, back after {took:.0f} s' if during else 'press in a search'
 
 
 # ---- 11: the radio chip ---------------------------------------------------------------
