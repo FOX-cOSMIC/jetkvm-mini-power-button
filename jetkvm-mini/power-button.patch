@@ -2498,7 +2498,7 @@ index e63d083..cbf6448 100644
      JETKVM_HTTP_SERVER_TASK_PRIORITY=${JETKVM_HTTP_SERVER_TASK_PRIORITY}
  )
 diff --git a/components/webrtc_transport/api_mcp.c b/components/webrtc_transport/api_mcp.c
-index cde8f16..c5581da 100644
+index cde8f16..60845ec 100644
 --- a/components/webrtc_transport/api_mcp.c
 +++ b/components/webrtc_transport/api_mcp.c
 @@ -17,7 +17,9 @@
@@ -2544,7 +2544,7 @@ index cde8f16..c5581da 100644
      /* A text too long for `text`; it replaces it. It is long_text_heap, or
       * a string of long_text_json. */
      const char *long_text;
-@@ -904,21 +914,198 @@ static bool tool_paste_text(tool_run_t *run)
+@@ -904,21 +914,230 @@ static bool tool_paste_text(tool_run_t *run)
          (unsigned)utf8_characters(text), keys);
  }
  
@@ -2577,23 +2577,59 @@ index cde8f16..c5581da 100644
 +    return "No power button";
 +}
 +
-+/* What the web UI shows. With power saving, video capture sleeps when nobody
-+ * watches, and then this says nothing about the computer. */
-+static power_picture_t power_picture(tool_run_t *run)
++/* What the web UI knows about the picture. A mode that the KVM cannot show
++ * comes from a computer that is on. */
++static bool power_video(tool_run_t *run, bool *ready, bool *refused)
 +{
 +    cJSON *video = NULL;
 +    char error[160];
 +    if (!call_method(run, "getVideoState", NULL, false, &video, error,
                       sizeof(error))) {
 -        return fail(run, "%s", error);
++        return false;
+     }
+-    cJSON_Delete(result);
+-    activity(run, "Sent a wake signal");
+-    return after_action(run, "Did the power action wake.");
++    *ready = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(video, "ready"));
++    const cJSON *reason = cJSON_GetObjectItemCaseSensitive(video, "error");
++    *refused = cJSON_IsString(reason) &&
++        strcmp(reason->valuestring, "out_of_range") == 0;
++    cJSON_Delete(video);
++    return true;
++}
++
++/* Without a look of its own. Capture stops when nobody watches, with power
++ * saving or while the KVM hides its display, so only a cable without power
++ * says that there is no picture. */
++static power_picture_t power_picture(tool_run_t *run)
++{
++    bool ready, refused;
++    if (!power_video(run, &ready, &refused)) {
 +        return POWER_PICTURE_UNKNOWN;
 +    }
-+    const bool ready =
-+        cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(video, "ready"));
-+    cJSON_Delete(video);
-+    return ready ? POWER_PICTURE_YES :
-+        jetkvm_video_is_sleep_active() ? POWER_PICTURE_UNKNOWN :
-+        POWER_PICTURE_NO;
++    return ready || refused ? POWER_PICTURE_YES :
++        !jetkvm_video_is_hdmi_connected() ? POWER_PICTURE_NO :
++        POWER_PICTURE_UNKNOWN;
++}
++
++/* This wakes the capture and keeps it awake for 30 seconds. It can take 8. */
++static power_picture_t power_look(tool_run_t *run)
++{
++    const jetkvm_video_screenshot_request_t probe = { .sizes_only = true };
++    jetkvm_video_screenshot_t sizes = { 0 };
++    const jetkvm_video_screenshot_result_t probed =
++        jetkvm_video_screenshot(&probe, &sizes);
++    if (probed == JETKVM_VIDEO_SCREENSHOT_OK) {
++        return POWER_PICTURE_YES;
++    }
++    bool ready, refused;
++    if (!power_video(run, &ready, &refused)) {
++        return POWER_PICTURE_UNKNOWN;
++    }
++    return refused ? POWER_PICTURE_YES :
++        probed == JETKVM_VIDEO_SCREENSHOT_NO_SIGNAL ? POWER_PICTURE_NO :
++        ready ? POWER_PICTURE_YES : POWER_PICTURE_UNKNOWN;
 +}
 +
 +static void power_usb(tool_run_t *run, char usb[POWER_USB_MAX])
@@ -2637,25 +2673,14 @@ index cde8f16..c5581da 100644
 +                 wait->valuedouble != (double)(int)wait->valuedouble)) {
 +        return fail(run, "wait must be a whole number of seconds from 0 to "
 +                         "%d.", MCP_WAIT_MAX_S);
-     }
--    cJSON_Delete(result);
--    activity(run, "Sent a wake signal");
--    return after_action(run, "Did the power action wake.");
++    }
 +    const int64_t start = esp_timer_get_time();
 +    jetkvm_power_button_state_t button;
 +    power_button_state(&button);
 +    const bool was_busy = strcmp(button.phase, "idle") != 0;
-+    /* This keeps the capture awake for 30 seconds after it, so a wait of 30
-+     * seconds from here never takes its sleep for a change. It can take 8
-+     * seconds, which count as well. */
-+    const jetkvm_video_screenshot_request_t probe = { .sizes_only = true };
-+    jetkvm_video_screenshot_t sizes = { 0 };
-+    const jetkvm_video_screenshot_result_t probed =
-+        jetkvm_video_screenshot(&probe, &sizes);
++    /* The look counts as part of the wait. */
++    power_picture_t picture = power_look(run);
 +    power_picture_t seen = power_picture(run);
-+    power_picture_t picture =
-+        probed == JETKVM_VIDEO_SCREENSHOT_OK ? POWER_PICTURE_YES :
-+        probed == JETKVM_VIDEO_SCREENSHOT_NO_SIGNAL ? POWER_PICTURE_NO : seen;
 +    char usb[POWER_USB_MAX];
 +    power_usb(run, usb);
 +    power_button_state(&button);
@@ -2673,11 +2698,18 @@ index cde8f16..c5581da 100644
 +        if (!over && (!wait || turn % MCP_WAIT_LOOK_TURNS != 0)) {
 +            continue;
 +        }
-+        const power_picture_t now = power_picture(run);
++        power_picture_t now = power_picture(run);
 +        if (now != seen) {
-+            seen = now;
-+            over = over || now != picture;
-+            picture = now;
++            /* The cable got power, the signal is gone or the capture has gone
++             * to sleep. Only a look tells which. */
++            if (now == POWER_PICTURE_UNKNOWN) {
++                now = power_look(run);
++            }
++            seen = power_picture(run);
++            if (now != POWER_PICTURE_UNKNOWN) {
++                over = over || now != picture;
++                picture = now;
++            }
 +        }
 +        char usb_now[POWER_USB_MAX];
 +        power_usb(run, usb_now);
@@ -2720,8 +2752,8 @@ index cde8f16..c5581da 100644
 +    power_button_state(&button);
 +    if (!error) {
 +        activity(run, force_off ?
-+                 "Held the power button to force the computer off" :
-+                 "Pressed the power button");
++                 "Started to hold the power button to force the computer off" :
++                 "Started a press of the power button");
 +        power_answer(run, POWER_TEXT_STARTED, NULL, &button,
 +                     power_picture(run));
 +        return true;
@@ -2754,7 +2786,7 @@ index cde8f16..c5581da 100644
  }
  
  static bool tool_mount_image(tool_run_t *run)
-@@ -1126,7 +1313,7 @@ typedef struct {
+@@ -1126,7 +1345,7 @@ typedef struct {
  
  static const char *const BUTTONS[] = { "left", "right", "middle", NULL };
  static const char *const DIRECTIONS[] = { "up", "down", "left", "right", NULL };
@@ -2763,7 +2795,7 @@ index cde8f16..c5581da 100644
  static const char *const MEDIA_MODES[] = { "cdrom", "disk", NULL };
  
  static const tool_t TOOLS[] = {
-@@ -1244,13 +1431,46 @@ static const tool_t TOOLS[] = {
+@@ -1244,13 +1463,46 @@ static const tool_t TOOLS[] = {
                false },
          },
      },
@@ -2815,10 +2847,10 @@ index cde8f16..c5581da 100644
      {
 diff --git a/components/webrtc_transport/power_text.c b/components/webrtc_transport/power_text.c
 new file mode 100644
-index 0000000..8075569
+index 0000000..346a8d8
 --- /dev/null
 +++ b/components/webrtc_transport/power_text.c
-@@ -0,0 +1,259 @@
+@@ -0,0 +1,262 @@
 +#include "power_text.h"
 +
 +#include <stdint.h>
@@ -2887,7 +2919,8 @@ index 0000000..8075569
 +
 +static const char UNCLEAR_AND_GONE[] =
 +    "The press may or may not have happened. If nothing at all has changed by "
-+    "then, it did not: call power again with presses=%u.";
++    "then, it did not happen, or the computer did not react: call power again "
++    "with presses=%u.";
 +
 +/* A system that is not dead shuts down or goes to sleep after a short press. */
 +static const char WENT_OFF[] =
@@ -3032,7 +3065,9 @@ index 0000000..8075569
 +        add(text, size, confirmed ?
 +            "The button device confirmed the last press. " :
 +            "The last press may or may not have happened. ");
-+        add(text, size,
++        add(text, size, kind == POWER_TEXT_STATUS ?
++            "The KVM could not look at the picture just now. Call "
++            "power_status again before you decide." :
 +            "This answer did not look at the picture. Call power_status now: "
 +            "it does, and it says what to do next.");
 +    } else if ((confirmed || unclear) && strcmp(action, "force_off") == 0 &&
@@ -3080,7 +3115,7 @@ index 0000000..8075569
 +}
 diff --git a/components/webrtc_transport/power_text.h b/components/webrtc_transport/power_text.h
 new file mode 100644
-index 0000000..b16fc80
+index 0000000..e1b338c
 --- /dev/null
 +++ b/components/webrtc_transport/power_text.h
 @@ -0,0 +1,36 @@
@@ -3104,7 +3139,7 @@ index 0000000..b16fc80
 +    POWER_TEXT_NOTHING_PRESSED,
 +} power_text_kind_t;
 +
-+/* Video capture can sleep when nobody watches. Then nobody knows. */
++/* The KVM does not always look: capture sleeps when nobody watches. */
 +typedef enum {
 +    POWER_PICTURE_NO,
 +    POWER_PICTURE_YES,
@@ -3154,10 +3189,10 @@ index 3b6f038..4d82830 100755
  node "${component_dir}/tests/check_acceptance_page.mjs"
 diff --git a/components/webrtc_transport/tests/test_power_text.c b/components/webrtc_transport/tests/test_power_text.c
 new file mode 100644
-index 0000000..82d2aa7
+index 0000000..d41f38d
 --- /dev/null
 +++ b/components/webrtc_transport/tests/test_power_text.c
-@@ -0,0 +1,405 @@
+@@ -0,0 +1,412 @@
 +#include <assert.h>
 +#include <stdint.h>
 +#include <stdio.h>
@@ -3396,7 +3431,8 @@ index 0000000..82d2aa7
 +        has(WENT_OFF);
 +        has("call power with action=press and presses=7");
 +        has("at least 3 minutes");
-+        has_not("did not react");
++        has_not("Only if the computer did not react");
++        if (variant % 2 != 0) has("it did not happen, or the computer did not react");
 +        has_not(NO_PROOF);
 +    }
 +    /* A press that never happened changes nothing. */
@@ -3428,6 +3464,12 @@ index 0000000..82d2aa7
 +    say(POWER_TEXT_NOTHING_PRESSED, "No.", true, "idle", 0, "", POWER_PICTURE_UNKNOWN, "not attached");
 +    line("nothing-pressed presses=0 state=idle last=none picture=unknown usb=not-attached ago=none action=none");
 +    has_not("simply be off");
++    /* power_status could not look: no word of a computer that is off, and no call that sends the agent in circles */
++    say(POWER_TEXT_STATUS, NULL, true, "idle", 7, "pressed", POWER_PICTURE_UNKNOWN, "not attached");
++    has("could not look at the picture just now");
++    has("Call power_status again");
++    has_not("off.");
++    has_not("it does");
 +    say(POWER_TEXT_STARTED, NULL, true, "pressing", 5, "", POWER_PICTURE_UNKNOWN, "configured");
 +    line("started presses=5 state=pressing last=none picture=unknown usb=configured ago=none action=none");
 +}
@@ -3565,10 +3607,10 @@ index 0000000..82d2aa7
 +}
 diff --git a/components/webrtc_transport/tests/test_power_tools.py b/components/webrtc_transport/tests/test_power_tools.py
 new file mode 100644
-index 0000000..e88f044
+index 0000000..becf52e
 --- /dev/null
 +++ b/components/webrtc_transport/tests/test_power_tools.py
-@@ -0,0 +1,536 @@
+@@ -0,0 +1,614 @@
 +#!/usr/bin/env python3
 +"""Run the MCP tools power and power_status against a scripted power button."""
 +from pathlib import Path
@@ -3634,18 +3676,21 @@ index 0000000..e88f044
 +
 +/* The KVM and the computer. */
 +static int64_t now_us;
-+static bool available, paired, ready, asleep;
++static bool available, paired;
++/* The computer sends a picture; its end of the cable has power; the KVM can show the mode; the capture sleeps, or the
++ * display is hidden, when nobody has looked for 30 seconds, and does so now; somebody opens the page just now. */
++static bool sends, cable, fits, saves, asleep, blocked;
++static int64_t awake_until;
 +static const char *phase, *usb;
 +static uint32_t presses;
 +static const char *last, *refusal, *last_action; /* NULL: from before a restart of the KVM */
 +static int64_t press_ends_us;   /* of a running press */
-+static bool ready_after_press;
-+static jetkvm_video_screenshot_result_t probe_result;
++static bool sends_after_press;
 +static uint32_t probe_ms;
 +static int probes, wakes, looks;
-+static char reported[80]; /* what a person who watches reads */
++static char reported[160]; /* what a person who watches reads */
 +static int64_t press_ended_us;
-+static int64_t ready_at_us, usb_at_us; /* when the computer changes, 0 for never */
++static int64_t picture_at_us, cable_at_us, usb_at_us; /* when the computer changes, 0 for never */
 +static char pressed[64];
 +
 +static int64_t esp_timer_get_time(void) { return now_us; }
@@ -3655,10 +3700,12 @@ index 0000000..e88f044
 +    if (strcmp(phase, "pressing") == 0 && now_us >= press_ends_us) {
 +        phase = "idle";
 +        last = "pressed";
-+        ready = ready_after_press;
++        sends = sends_after_press;
 +        press_ended_us = press_ends_us;
 +    }
-+    if (ready_at_us != 0 && now_us >= ready_at_us) ready = !ready, ready_at_us = 0;
++    if (picture_at_us != 0 && now_us >= picture_at_us) sends = !sends, cable = cable || sends, picture_at_us = 0;
++    if (cable_at_us != 0 && now_us >= cable_at_us) cable = true, cable_at_us = 0;
++    if (saves && now_us >= awake_until) asleep = true;
 +    if (usb_at_us != 0 && now_us >= usb_at_us) usb = "configured", usb_at_us = 0;
 +}
 +static void api_delay_ms(uint32_t ms) { pass(ms); }
@@ -3668,11 +3715,16 @@ index 0000000..e88f044
 +    (void)shot;
 +    assert(request->sizes_only);
 +    ++probes;
-+    pass(probe_ms);
-+    if (asleep) asleep = false, ready = probe_result == JETKVM_VIDEO_SCREENSHOT_OK;
-+    return probe_result;
++    if (!cable) return JETKVM_VIDEO_SCREENSHOT_NO_SIGNAL; /* before it wakes anything */
++    if (blocked) return JETKVM_VIDEO_SCREENSHOT_SESSION_START;
++    asleep = false;
++    awake_until = now_us + 60000000;
++    const bool good = sends && fits;
++    pass(good ? probe_ms : 8000);
++    awake_until = now_us + 30000000;
++    return good ? JETKVM_VIDEO_SCREENSHOT_OK : JETKVM_VIDEO_SCREENSHOT_NO_SIGNAL;
 +}
-+bool jetkvm_video_is_sleep_active(void) { return asleep; }
++bool jetkvm_video_is_hdmi_connected(void) { return cable; }
 +bool jetkvm_power_button_available(void) { return available; }
 +void jetkvm_power_button_state(jetkvm_power_button_state_t *state)
 +{
@@ -3709,7 +3761,9 @@ index 0000000..e88f044
 +        *result = cJSON_CreateString(usb);
 +    } else if (strcmp(method, "getVideoState") == 0) {
 +        *result = cJSON_CreateObject();
++        const bool ready = sends && fits && !asleep;
 +        cJSON_AddBoolToObject(*result, "ready", ready);
++        if (!ready) cJSON_AddStringToObject(*result, "error", sends && !fits && !asleep ? "out_of_range" : "no_signal");
 +        ++looks;
 +    } else {
 +        snprintf(error, capacity, "no answer");
@@ -3743,19 +3797,18 @@ index 0000000..e88f044
 +static void begin(void)
 +{
 +    now_us = 1000000;
-+    available = paired = ready = true;
-+    ready_after_press = true;
++    available = paired = sends = cable = fits = sends_after_press = true;
++    saves = asleep = blocked = false;
++    awake_until = 0;
 +    phase = "idle";
 +    usb = "configured";
 +    presses = 5;
 +    last = "";
 +    refusal = last_action = NULL;
-+    probe_result = JETKVM_VIDEO_SCREENSHOT_OK;
 +    probe_ms = 20;
 +    probes = wakes = looks = 0;
-+    press_ended_us = ready_at_us = usb_at_us = 0;
++    press_ended_us = picture_at_us = cable_at_us = usb_at_us = 0;
 +    pressed[0] = reported[0] = '\0';
-+    asleep = false;
 +}
 +static void running(int64_t ms)
 +{
@@ -3768,6 +3821,11 @@ index 0000000..e88f044
 +        fprintf(stderr, "expected: %s\nactual: %s\n", expected, result.text);
 +        assert(!"first line");
 +    }
++}
++static void has(const char *words, bool wanted)
++{
++    if ((strstr(result.text, words) != NULL) != wanted) fprintf(stderr, "\"%s\" is %sin: %s\n", words, wanted ? "not " : "", result.text);
++    assert((strstr(result.text, words) != NULL) == wanted);
 +}
 +static int64_t ms_since(int64_t start) { return (now_us - start) / 1000; }
 +
@@ -3784,7 +3842,7 @@ index 0000000..e88f044
 +{
 +    begin();
 +    running(4000);
-+    ready_after_press = false;
++    sends_after_press = cable = false;
 +    const int64_t start = now_us;
 +    assert(call(tool_power_status, NULL));
 +    line("presses=5 state=idle last=pressed picture=no usb=configured ago=0 action=none");
@@ -3812,19 +3870,18 @@ index 0000000..e88f044
 +{
 +    /* the picture */
 +    begin();
-+    ready = false;
-+    probe_result = JETKVM_VIDEO_SCREENSHOT_NO_SIGNAL;
-+    ready_at_us = now_us + 12000000;
++    sends = cable = false;
++    picture_at_us = now_us + 12000000;
 +    int64_t start = now_us;
 +    assert(call(tool_power_status, "{\"wait\":30}"));
 +    line("presses=5 state=idle last=none picture=yes usb=configured ago=none action=none");
 +    between(ms_since(start), 12000, 13500);
 +    begin();
-+    ready_at_us = now_us + 5000000;
++    picture_at_us = now_us + 5000000;
 +    start = now_us;
 +    assert(call(tool_power_status, "{\"wait\":30}"));
 +    line("presses=5 state=idle last=none picture=no usb=configured ago=none action=none");
-+    between(ms_since(start), 5000, 6500);
++    between(ms_since(start), 13000, 14500); /* the cable still has power, so a look decides */
 +    /* the USB connection */
 +    begin();
 +    usb = "not attached";
@@ -3882,20 +3939,66 @@ index 0000000..e88f044
 +    /* Without wait only the press counts, as before. */
 +    begin();
 +    running(6000);
-+    ready_at_us = now_us + 2000000;
++    picture_at_us = now_us + 2000000;
 +    start = now_us;
 +    assert(call(tool_power_status, NULL));
 +    line("presses=5 state=idle last=pressed picture=yes usb=configured ago=0 action=none");
 +    between(ms_since(start), 6000, 6300);
 +}
-+static void a_picture_that_only_the_probe_sees_is_no_change(void)
++/* With power saving or a hidden display, the capture stops 30 seconds after the last look. */
++static void a_capture_that_falls_asleep_is_no_change(void)
 +{
 +    begin();
-+    ready = false; /* the probe says yes */
-+    const int64_t start = now_us;
-+    assert(call(tool_power_status, "{\"wait\":10}"));
++    saves = true;
++    asleep = true;
++    int64_t start = now_us;
++    assert(call(tool_power_status, "{\"wait\":30}"));
 +    line("presses=5 state=idle last=none picture=yes usb=configured ago=none action=none");
-+    between(ms_since(start), 10000, 10300);
++    between(ms_since(start), 30000, 30300);
++    /* The computer is off, and its end of the cable has no power: nothing wakes or holds the capture. */
++    for (int sleeps = 0; sleeps < 2; ++sleeps) {
++        begin();
++        sends = cable = false;
++        saves = true;
++        asleep = sleeps;
++        awake_until = now_us + 7000000;
++        start = now_us;
++        assert(call(tool_power_status, "{\"wait\":30}"));
++        line("presses=5 state=idle last=none picture=no usb=configured ago=none action=none");
++        between(ms_since(start), 30000, 30300);
++        /* It starts: a sleeping capture must not hide that. */
++        begin();
++        sends = cable = false;
++        saves = true;
++        asleep = sleeps;
++        awake_until = now_us + 7000000;
++        picture_at_us = now_us + 12000000;
++        start = now_us;
++        assert(call(tool_power_status, "{\"wait\":30}"));
++        line("presses=5 state=idle last=none picture=yes usb=configured ago=none action=none");
++        between(ms_since(start), 12000, 13500);
++    }
++}
++static void a_look_that_is_not_possible_is_no_change(void)
++{
++    begin();
++    sends = cable = false;
++    blocked = true;
++    cable_at_us = now_us + 5000000;
++    const int64_t start = now_us;
++    assert(call(tool_power_status, "{\"wait\":30}"));
++    line("presses=5 state=idle last=none picture=no usb=configured ago=none action=none");
++    between(ms_since(start), 30000, 30300);
++}
++static void one_look_is_enough_for_a_cable_with_power(void)
++{
++    begin();
++    sends = false;
++    const int64_t start = now_us;
++    assert(call(tool_power_status, "{\"wait\":30}"));
++    line("presses=5 state=idle last=none picture=no usb=configured ago=none action=none");
++    between(ms_since(start), 30000, 30300);
++    assert(probes == 1);
 +}
 +static void a_wrong_wait_does_nothing(void)
 +{
@@ -3914,30 +4017,41 @@ index 0000000..e88f044
 +{
 +    /* Nobody watches, so the capture sleeps until the probe wakes it. */
 +    begin();
-+    ready = false;
++    asleep = true;
 +    assert(call(tool_power_status, NULL));
 +    line("presses=5 state=idle last=none picture=yes usb=configured ago=none action=none");
 +    begin();
-+    probe_result = JETKVM_VIDEO_SCREENSHOT_NO_SIGNAL;
++    sends = false;
 +    usb = "not attached";
 +    assert(call(tool_power_status, NULL));
 +    line("presses=5 state=idle last=none picture=no usb=not-attached ago=none action=none");
++    /* a mode that the KVM cannot show is a picture */
 +    begin();
-+    probe_result = JETKVM_VIDEO_SCREENSHOT_SESSION_START;
++    fits = false;
++    assert(call(tool_power_status, NULL));
++    line("presses=5 state=idle last=none picture=yes usb=configured ago=none action=none");
++    assert(call(tool_power, "{\"action\":\"press\",\"presses\":4}") == false);
++    line("nothing-pressed presses=5 state=idle last=none picture=yes usb=configured ago=none action=none");
++    /* no look is possible */
++    begin();
++    blocked = true;
 +    usb = NULL;
 +    assert(call(tool_power_status, NULL));
 +    line("presses=5 state=idle last=none picture=yes usb=unknown ago=none action=none");
++    begin();
++    blocked = asleep = true;
++    last = "pressed";
++    usb = "not attached";
++    assert(call(tool_power_status, NULL));
++    line("presses=5 state=idle last=pressed picture=unknown usb=not-attached ago=none action=none");
++    has("could not look at the picture", true);
++    has("as off", false);
 +}
 +static void line_of(const char *format, const char *action)
 +{
 +    char expected[160];
 +    snprintf(expected, sizeof(expected), format, action);
 +    line(expected);
-+}
-+static void has(const char *words, bool wanted)
-+{
-+    if ((strstr(result.text, words) != NULL) != wanted) fprintf(stderr, "\"%s\" is %sin: %s\n", words, wanted ? "not " : "", result.text);
-+    assert((strstr(result.text, words) != NULL) == wanted);
 +}
 +static const char TWICE[] = "most likely this very call, which arrived twice: treat it as your own.";
 +static void a_press_starts_and_returns(void)
@@ -3975,10 +4089,8 @@ index 0000000..e88f044
 +    begin();
 +    usb = "not attached";
 +    asleep = true;
-+    ready = false;
 +    assert(call(tool_power, "{\"action\":\"force_off\",\"presses\":5}"));
 +    line("started presses=6 state=pressing last=none picture=unknown usb=not-attached ago=none action=force_off");
-+    ready_after_press = false;
 +    pass(6000);
 +    assert(!call(tool_power, "{\"action\":\"force_off\",\"presses\":5}"));
 +    line("nothing-pressed presses=6 state=idle last=pressed picture=unknown usb=not-attached ago=0 action=force_off");
@@ -3986,6 +4098,12 @@ index 0000000..e88f044
 +    has("Call power_status now", true);
 +    has("as off", false);
 +    assert(asleep && probes == 0);
++    /* a cable without power is no picture, also without a look */
++    cable = false;
++    assert(!call(tool_power, "{\"action\":\"force_off\",\"presses\":5}"));
++    line("nothing-pressed presses=6 state=idle last=pressed picture=no usb=not-attached ago=0 action=force_off");
++    has("as off", true);
++    cable = true;
 +    /* power_status wakes it */
 +    assert(call(tool_power_status, "{\"wait\":5}"));
 +    line("presses=6 state=idle last=pressed picture=yes usb=not-attached ago=5 action=force_off");
@@ -3994,13 +4112,13 @@ index 0000000..e88f044
 +{
 +    begin();
 +    assert(call(tool_power, "{\"action\":\"press\",\"presses\":5}"));
-+    assert(strcmp(reported, "Pressed the power button. ") == 0);
++    assert(strcmp(reported, "Started a press of the power button. ") == 0);
 +    assert(!call(tool_power, "{\"action\":\"press\",\"presses\":5}"));
 +    assert(call(tool_power_status, NULL));
-+    assert(strcmp(reported, "Pressed the power button. ") == 0);
++    assert(strcmp(reported, "Started a press of the power button. ") == 0);
 +    begin();
 +    assert(call(tool_power, "{\"action\":\"force_off\",\"presses\":5}"));
-+    assert(strcmp(reported, "Held the power button to force the computer off. ") == 0);
++    assert(strcmp(reported, "Started to hold the power button to force the computer off. ") == 0);
 +}
 +static void a_press_in_between_is_named(void)
 +{
@@ -4079,7 +4197,9 @@ index 0000000..e88f044
 +    wait_ends_when_something_happens();
 +    a_press_that_ends_during_the_look_at_the_picture_counts();
 +    wait_ends_after_its_time();
-+    a_picture_that_only_the_probe_sees_is_no_change();
++    a_capture_that_falls_asleep_is_no_change();
++    a_look_that_is_not_possible_is_no_change();
++    one_look_is_enough_for_a_cable_with_power();
 +    a_wrong_wait_does_nothing();
 +    status_says_what_the_picture_is();
 +    a_press_starts_and_returns();
@@ -4142,7 +4262,7 @@ index a47a7e0..82eed6f 100644
       * into its own reply buffer, which the dispatcher fills only later. */
      context.virtual_media.list_files = rpc_list_virtual_media_files_api_adapter;
 diff --git a/docs/api.md b/docs/api.md
-index d15d097..6b90060 100644
+index d15d097..b234bce 100644
 --- a/docs/api.md
 +++ b/docs/api.md
 @@ -101,7 +101,8 @@ The role of the token sets the tools that the agent gets.
@@ -4166,7 +4286,7 @@ index d15d097..6b90060 100644
 +1. `power_status` gives `presses`, the number of presses so far.
 +1. `power` with `press` or `force_off` needs that number. It presses only while the number is still the current one, so a call that arrives twice, or that is sent again after a lost answer, presses once. It returns when the press has started.
 +1. `power_status` gives the result when `state` is `idle`. While a press runs, the call waits a maximum of 10 seconds for its end.
-+1. `power_status` with `wait` (0 to 30 seconds) also waits for the computer: it returns when a press ends or when the picture or the USB connection changes, at the latest after that time. A computer can take minutes to start, so call it again until something changes.
++1. `power_status` with `wait` (0 to 30 seconds) also waits for the computer: it returns when a press ends or when the picture or the USB connection changes, at the latest after that time. A look at the picture near the end can add 8 seconds. A computer can take minutes to start, so call it again until something changes.
 +
 +The text of both tools starts with one line for programs. The rest of the text says what the line means and what to do next.
 +
@@ -4179,7 +4299,7 @@ index d15d097..6b90060 100644
 +| `presses` | Goes up by one with each press that starts, also one from the web UI. |
 +| `state` | `idle`, `pressing`, `searching` or `pairing` (a person sets up a button), or `no-button`. |
 +| `last` | `pressed`: the button device confirmed the press, which does not prove that the computer reacted. `not-pressed`: nothing happened, and it is safe to press again. `unclear`: the press may have happened, so look at the computer first. `refused`: nothing happened, and a person has to look at the button device. `none`: no result, or older than 10 minutes, or a press is running. |
-+| `picture` | `yes` or `no`: whether the computer sends a picture. `unknown` when video capture sleeps, which it does with power saving when nobody has watched for a while. `power` leaves it asleep, `power_status` wakes it. |
++| `picture` | `yes` or `no`: whether the computer sends a picture. `yes` also for a mode that the Mini cannot show. `unknown` when the Mini has not looked: video capture can stop when nobody watches, with power saving or a hidden display. `power` does not look, `power_status` does. |
 +| `usb` | The state of `getUSBState`, with `-` for the space: `configured`, `suspended`, `addressed`, `attached` or `not-attached`. `unknown` when it cannot be read. |
 +| `ago` | Seconds since the last press ended. `none` when `last` is `none`, or when the Mini has restarted since that press. |
 +| `action` | The last press, or the one that runs: `press` or `force_off`. `none` when there is no result and no running press, or when the Mini has restarted since that press. |

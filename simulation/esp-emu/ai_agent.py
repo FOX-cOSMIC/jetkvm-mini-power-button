@@ -8,6 +8,7 @@ of the results: whether its last words are true is for a person to judge.
 """
 import asyncio
 import base64
+import ctypes
 import json
 import os
 import re
@@ -19,7 +20,7 @@ import real  # first: it tells Python where the others are
 import pairing
 import rescue
 from chips import expect
-from paths import RUN
+from paths import RUN, WORK
 from seed import TOKENS
 
 SENTENCE = 'The computer hangs, get it running again.'
@@ -42,13 +43,51 @@ class SlowComputer(rescue.Computer):
         await super().pressed(ms)
 
 
+class Words:
+    """The firmware's own power_text.c, built for this computer. The emulated Mini has no HDMI chip, so its answer is
+    written again as the Mini would have written it with a picture."""
+    KINDS = ('', 'started ', 'nothing-pressed ')
+    LINE = re.compile(r'(started |nothing-pressed )?presses=(\d+) state=(\S+) last=(\S+) picture=no usb=(\S+) ago=(\S+) action=(\S+)\n')
+
+    class Button(ctypes.Structure):
+        """jetkvm_power_button_state_t; with_picture notices when it does not match any more."""
+        _fields_ = [('paired', ctypes.c_bool), ('phase', ctypes.c_char_p), ('presses', ctypes.c_uint32), ('last', ctypes.c_char * 16),
+                    ('ago', ctypes.c_int32), ('action', ctypes.c_char_p)]
+
+    def __init__(self, folder):
+        parts = f'{WORK}/mini/components'
+        subprocess.run(['cc', '-shared', '-fPIC', f'-I{parts}/webrtc_transport', f'-I{parts}/jetkvm_power_button/include',
+                        f'{parts}/webrtc_transport/power_text.c', '-o', f'{folder}/words.so'], check=True)
+        self.power_text = ctypes.CDLL(f'{folder}/words.so').power_text
+
+    def write(self, kind, why, button, picture, usb):
+        text = ctypes.create_string_buffer(2048)
+        self.power_text(text, ctypes.c_size_t(len(text)), kind, why.encode(), ctypes.byref(button), picture, usb.replace('-', ' ').encode())
+        return text.value.decode()
+
+    def with_picture(self, text):
+        if not (match := self.LINE.match(text)):
+            return text
+        kind, presses, state, last, usb, ago, action = match.groups()
+        button = self.Button(state != 'no-button', ('idle' if state == 'no-button' else state).encode(), int(presses),
+                             ('' if last == 'none' else last).encode(), -1 if ago == 'none' else int(ago),
+                             {'press': b'power-short', 'force_off': b'power-long'}.get(action))
+        kind = self.KINDS.index(kind or '')
+        if last == 'refused':
+            return text.replace('picture=no', 'picture=yes', 1)  # only the first line does not tell which refusal it was
+        before, after = self.write(kind, '\1', button, 0, usb).split('\1') if kind == 2 else (self.write(kind, '', button, 0, usb), '')
+        if not (text.startswith(before) and text.endswith(after)):
+            raise RuntimeError(f'the Mini says {text!r}, and its own source {before + after!r}')
+        return self.write(kind, text[len(before):len(text) - len(after)], button, 1, usb)
+
+
 class Screen:
     """What the computer shows, put into the Mini's answers on their way to the agent."""
     SHOWS = {'hangs': 'frozen', 'starts': 'starting', 'runs': 'login', 'shuts down': 'login'}
     NONE = 'the connected computer sends no picture'
 
-    def __init__(self, proxy, computer):
-        self.computer, self.forward = computer, proxy.forward
+    def __init__(self, proxy, computer, folder):
+        self.computer, self.forward, self.words = computer, proxy.forward, Words(folder)
         proxy.forward = self.look
 
     def look(self, method, path, headers, body):
@@ -57,9 +96,7 @@ class Screen:
         if name and content.startswith(b'{') and 'result' in (answer := json.loads(content)):
             for part in list(answer['result'].get('content', ())):
                 text = part.get('text', '')
-                part['text'] = re.sub(r'(presses=.* )picture=no', r'\1picture=yes', text)
-                if 'usb=configured' in text:
-                    part['text'] = part['text'].replace(' A missing picture or USB connection does not prove that the computer is off.', '')
+                part['text'] = self.words.with_picture(text)
                 if self.NONE in text:
                     part['text'] = text.replace(f'No screenshot: {self.NONE}.', '').replace(self.NONE, 'Screenshot, 1280x720.').strip()
                     with open(f'{real.HERE}/pictures/{name}.png', 'rb') as file:
@@ -128,7 +165,7 @@ async def ai_rescue(w):
     if case == 'slow start':
         computer.BOOT = 120.0
     if not os.environ.get('PB_AI_BLIND'):
-        Screen(w.proxy, computer)
+        Screen(w.proxy, computer, kvm.socket_folder)
     while (await agent.status())['usb'] != ('not-attached' if computer.state == 'off' else 'configured'):
         await asyncio.sleep(0.2)
     if case == 'bad radio':

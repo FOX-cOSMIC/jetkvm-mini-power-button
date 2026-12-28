@@ -336,6 +336,8 @@ class RealMini(RadioChip, Kvm):
 
     def radio_chip_says(self, text):
         self.log.append((time.monotonic(), 'C5: ' + text.replace('ESP-ROM', 'ROM')))
+        if 'Emulator restarted' in text and self.controller:  # by itself, after a crash: a real one forgets its search too
+            self.controller.go_quiet()
         if 'Returned from app_main' in text:  # it has started again, with its program as it was
             self.patched = ''
             if self.fault:
