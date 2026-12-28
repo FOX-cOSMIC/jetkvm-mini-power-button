@@ -184,6 +184,7 @@ static void tap(const char *action)
     if (!finger && !sim.grave && !is("pressed") && board == sim.device[BOARD].life) {
         broken("no serious fault, but the press fails: %s", answer);
     }
+    if (!finger && plan.count == 1 && sim.result_lost && !is("pressed")) broken("a flash that takes nothing keeps the owner from his button");
     judge();
 }
 
@@ -409,6 +410,59 @@ static void failed_board_and_back(const char *first, const char *second)
 static void failed_board_then_finger(void) { failed_board_and_back(OTHER_ID, FINGER_ID); }
 static void finger_then_failed_board(void) { failed_board_and_back(FINGER_ID, OTHER_ID); }
 
+/* An AI agent names the number of presses it has read. Its call arrives twice,
+ * and because no answer comes back it sends it once more after the press, and
+ * again after a restart of the KVM. All of them together press once at most. */
+static uint32_t agent_read;
+static const char *press_once(const char *action) { return jetkvm_power_button_press_once(action, agent_read); }
+
+static void agent_calls(const char *action)
+{
+    char before[32];
+    const int count = tap_number(), life = sim.device[KVM].life;
+    (void)snprintf(before, sizeof(before), "%s", shown("lastPress"));
+    say("the agent sends %s, %u", action, (unsigned)agent_read);
+    const char *error = ask_kvm(press_once, action);
+    const int now = tap_number();
+    if (life != sim.device[KVM].life || !call.over) return;
+    if (error == NULL && (count != (int)agent_read || now != count + 1)) broken("a call with %u is accepted at %d", (unsigned)agent_read, count);
+    if (error != NULL && now != count) broken("a refused call counts");
+    if (error != NULL && strstr(panel, "\"phase\":\"idle\"") != NULL && strcmp(shown("lastPress"), before) != 0) {
+        broken("a refused call changes the last result from \"%s\"", before);
+    }
+}
+
+static void agent_waits(void)
+{
+    if (!wait_for("\"phase\":\"idle\"", PATIENCE_MS)) broken("the KVM stays busy with a press");
+    (void)snprintf(answer, sizeof(answer), "%s", tap_number() > (int)agent_read ? shown("lastPress") : "not-accepted");
+    say("the agent reads \"%s\"", answer);
+    judge();
+}
+
+static void agent(const char *action)
+{
+    finger = has_button(FINGER_ID);
+    wanted_ms = strcmp(action, "power-long") == 0 ? FORCE_MS : 500;
+    sim.presses = 0;
+    agent_read = (uint32_t)tap_number();
+    sim.faulty = true;
+    agent_calls(action);
+    agent_calls(action);
+    agent_waits();
+    agent_calls(action);
+    agent_waits();
+    calm();
+    sim_unplug();
+    (void)sim_run(CALM_MS, kvm_on);
+    agent_calls(action);
+    agent_waits();
+    if (sim.wrong[0] == '\0' && sim.presses == 0 && !sim.grave) broken("the agent's press never happens");
+    next_press_works();
+}
+static void agent_short(void) { agent("power-short"); }
+static void agent_long(void) { agent("power-long"); }
+
 static void finger_tap(void) { sim.finger_there = true; one_tap(); }
 static void finger_two_taps(void) { sim.finger_there = true; long_then_short(); }
 
@@ -498,6 +552,8 @@ static const struct scenario { const char *name; void (*play)(void); int paired,
     { "a stranger connects and stays", stranger, RELAY, 3 },
     { "a press as the last result goes", tap_as_a_result_goes, RELAY, 3 },
     { "a day later", a_day, RELAY, 3 },
+    { "an agent sends its short press again and again", agent_short, RELAY, 2 },
+    { "an agent sends its long press again and again", agent_long, RELAY, 2 },
 };
 #define COUNT (sizeof(SCENARIOS) / sizeof(SCENARIOS[0]))
 

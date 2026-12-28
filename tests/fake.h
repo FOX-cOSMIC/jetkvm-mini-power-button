@@ -80,6 +80,7 @@ void nvs_close(nvs_handle_t nvs);
 esp_err_t nvs_commit(nvs_handle_t nvs);
 esp_err_t nvs_set_blob(nvs_handle_t nvs, const char *key, const void *data, size_t length);
 esp_err_t nvs_get_blob(nvs_handle_t nvs, const char *key, void *data, size_t *length);
+esp_err_t nvs_erase_key(nvs_handle_t nvs, const char *key);
 
 /* ---- Signatures: any mixing function will do here ---- */
 typedef int psa_status_t;
