@@ -1,14 +1,16 @@
 """The Mini loses its network in every way that a router can fail, and must come back by itself. Scenarios for real.py;
 real.py says how the router goes away. Each one says after how many seconds the Mini was back."""
 import asyncio
+import http.client
 import re
 import time
 
 from chips import expect
 
 SECONDS = {'router_away': 1500, 'router_late': 900, 'router_refuses': 1200, 'no_address': 1200, 'short_failures': 900,
-           'radio_chip_restarts': 1800, 'wifi_and_press': 900}
+           'radio_chip_restarts': 1800, 'dead_link': 1300, 'wifi_and_press': 900}
 BACK = 180  # s, so long may it take after the router is as it should be
+DEAD = 360  # s, so long may it take when nothing tells the Mini that its connection is dead
 
 
 def count(kvm, word, since=0):
@@ -54,7 +56,7 @@ def clashes(kvm, since=0):
 
 
 async def ready(w):
-    w.router_fails = True
+    w.debugged = ('esp32c5',)
     await w.fill(1, 1)
     kvm, board = w.kvms[0], w.boards[0]
     expect('pairing', await kvm.pair(board.id, board), 'paired')
@@ -158,6 +160,56 @@ async def short_failures(w):
     took = time.monotonic() - start
     await still_presses(w, kvm)
     return f'away for {", ".join(f"{one:.0f}" for one in lengths)} s, noticed {lost} times, back after {took:.0f} s'
+
+
+async def dead_link(w):
+    """The Mini is joined and hears the router's beacons, but nothing it sends or gets arrives, until it joins again. No
+    message tells it so. The emulator does that by itself after a search on a connection at 2.4 GHz. A gateway that
+    never answers a ping is no dead link."""
+    case = w.note = ('nothing gets through', 'after a search', 'silent gateway', 'clients keep asking')[w.number % 4]
+    w.pings = case != 'silent gateway'
+    kvm, _ = await ready(w)
+    seen = len(kvm.log)
+    if case == 'silent gateway':
+        await asyncio.sleep(2 * DEAD)
+        expect('new joins', (count(kvm, 'Joining Wi-Fi', seen), count(kvm, 'Wi-Fi disconnected', seen)), (0, 0))
+        await still_presses(w, kvm)
+        return f'{case}: still connected after {2 * DEAD} s'
+    if case == 'after a search':
+        expect('band', 'error' in await asyncio.to_thread(kvm.call, 'setWifiBand', band='2.4ghz'), False)
+        await kvm.online(seen, 120)
+    await asyncio.sleep(30)  # the Mini notices only that a router no longer answers which has answered before
+    seen, asked = len(kvm.log), []
+    async def client():
+        while True:
+            try:
+                await asyncio.to_thread(kvm.mcp, 'tools/list')
+                asked.append(True)
+            except (OSError, http.client.HTTPException):
+                asked.append(False)
+            await asyncio.sleep(1)
+    if case == 'after a search':
+        expect('search', 'error' in await asyncio.to_thread(kvm.call, 'scanWifiNetworks', refresh=True), False)
+        await kvm.says('Wi-Fi scan done', seen, 60)
+    else:
+        await kvm.router('gives no address')
+        if 'clients' in case:
+            w.tasks += [asyncio.create_task(client()) for _ in range(4)]
+    start = time.monotonic()
+    await kvm.says('Wi-Fi disconnected', seen, DEAD)
+    noticed = time.monotonic() - start
+    if case == 'after a search':
+        await kvm.online(seen, DEAD)
+    else:
+        await back(kvm)
+    took = time.monotonic() - start
+    expect(f'back after {took:.0f} s', took < DEAD, True)
+    if 'clients' in case:
+        expect(f'calls without an answer, of {len(asked)}', asked.count(False) > 0, True)
+        await asyncio.sleep(5)
+        expect('the last calls', asked[-3:], [True] * 3)
+    await still_presses(w, kvm)
+    return f'{case}: noticed after {noticed:.0f} s, back after {took:.0f} s'
 
 
 # ---- 10: Wi-Fi and Bluetooth take turns --------------------------------------------

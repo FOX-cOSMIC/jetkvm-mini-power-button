@@ -34,6 +34,7 @@ from cosim_tcp import wire  # noqa: E402
 from cosim_tcp.device import Device, Session  # noqa: E402
 from cosim_tcp.devices.clock import Clock  # noqa: E402
 
+import endure  # noqa: E402
 import network  # noqa: E402
 import pairing  # noqa: E402
 import rescue  # noqa: E402
@@ -42,7 +43,6 @@ from seed import TOKENS  # noqa: E402
 
 EMULATOR = f'{WORK}/esp-emu/esp-emu'
 RELAY, LED, BUTTON = 2, 7, 9
-PRESSES = 60  # of endurance
 
 
 def free_port():
@@ -71,7 +71,7 @@ class UsbCable(Device):
     sets the Mini up as a USB device only when the computer is on. The emulator cannot take the 5 V away."""
     def __init__(self, on):
         super().__init__(None)
-        self.on, self.there, self.number = on, False, 0
+        self.on, self.there, self.tries = on, False, 0
 
     def claims(self):
         return [wire.usb_host_claim(0)]
@@ -82,9 +82,18 @@ class UsbCable(Device):
 
     def set_up(self):
         if self.on and self.there:
-            for request, value in ((5, 1), (9, 1)):  # SET_ADDRESS, SET_CONFIGURATION
-                self.number += 1
-                self.bus.usb_transfer(self.number, 0, setup=struct.pack('<BBHHH', 0, request, value, 0, 0), timeout_us=1_000_000)
+            self.request(5)
+
+    def request(self, number):
+        """SET_ADDRESS or SET_CONFIGURATION, both with 1. Its result comes to usb_result."""
+        self.bus.usb_transfer(number, 0, setup=struct.pack('<BBHHH', 0, number, 1, 0, 0), timeout_us=1_000_000)
+
+    def usb_result(self, number, status, data, sent):
+        if status == 'ok' and number == 5:
+            self.request(9)
+        elif status != 'ok' and self.tries < 3:
+            self.tries += 1
+            self.request(number)
 
 
 def leave(session):
@@ -93,19 +102,29 @@ def leave(session):
         session.sock.shutdown(socket.SHUT_RDWR)
 
 
+# The emulator's gateway answers pings only when it lets everything out too. This keeps the whole emulator on this computer.
+CLOSED = ('sandbox-exec', '-p', '(version 1)(allow default)(deny network-outbound (remote ip "*:*"))'
+                                '(allow network-outbound (remote ip "localhost:*"))(allow network-outbound (remote unix))')
+
+
 class Real:
     """One esp-emu process: console, Bluetooth line, switch for the power."""
-    def __init__(self, name, chip, image, elf, *options, persistent=True):
-        self.name, self.chip, self.elf, self.options = name, chip, elf, options
+    def __init__(self, device, chip, image, elf, *options):
+        self.name, self.chip, self.elf, self.options = device.name, chip, elf, options
+        self.debugged, self.first_tick, self.gdb_free = chip in device.debugged, device.first_tick.get(chip), asyncio.Lock()
+        self.wrapper = CLOSED if device.pings else ()
         self.folder = tempfile.mkdtemp(prefix='pb')
         self.image = f'{self.folder}/flash.bin'
         shutil.copyfile(image, self.image)
         self.process, self.on_line, self.log = None, None, []
 
-    async def launch(self, hci=False):
+    async def launch(self, hci=False, halted=True):
         self.control = free_port()
-        command = [EMULATOR, '--config', f'{HERE}/settings.json', '--chip', self.chip, '--firmware', self.image,
+        command = [*self.wrapper, EMULATOR, '--config', f'{HERE}/settings.json', '--chip', self.chip, '--firmware', self.image,
                    '--elf', self.elf, '--control-tcp', f'127.0.0.1:{self.control}', '--no-panic-intercept', *self.options]
+        if self.debugged or self.first_tick:
+            self.gdb = free_port()
+            command += ['--gdb', str(self.gdb), *(['--gdb-halt'] if self.first_tick and halted else [])]
         if hci:
             ready = asyncio.Event()
             self.port = HciPort(ready)
@@ -116,8 +135,16 @@ class Real:
             *command, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
         _running.add(self.process)
         self.reader = asyncio.create_task(self.read())
+        if self.first_tick and halted:
+            await self.set_clock()
         if hci:
             await asyncio.wait_for(ready.wait(), 20)
+
+    async def set_clock(self):
+        """At the next start, as FreeRTOS does it for its own tests of the overflow with configINITIAL_TICK_COUNT."""
+        said = await self.inside('break xPortStartScheduler', 'continue', f'set var xTickCount = {self.first_tick}u',
+                                 'printf "IS %u\\n", xTickCount', 'delete')
+        expect(f'first tick: {said[-400:]}', f'IS {self.first_tick}' in said, True)
 
     async def read(self):
         """Never stops before the emulator does: with nobody reading, the emulator would wait for ever."""
@@ -129,6 +156,17 @@ class Real:
                 self.log.append((time.monotonic(), text))
                 if self.on_line:
                     self.on_line(text)
+
+    async def inside(self, *commands):
+        """Lets gdb do this in the running chip, and returns what it says."""
+        async with self.gdb_free:
+            while not any('GDB stub listening' in text for _, text in self.log):  # a try would let a halted chip go
+                await asyncio.sleep(0.05)
+            gdb = await asyncio.create_subprocess_exec(
+                GDB, '-batch', '-nx', self.elf, *(part for command in (f'target remote 127.0.0.1:{self.gdb}', *commands, 'detach')
+                                                  for part in ('-ex', command)),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            return (await asyncio.wait_for(gdb.communicate(), 60))[0].decode(errors='replace')
 
     async def join(self, port, *devices):
         """Connects devices of ours to the chip, until leave()."""
@@ -158,6 +196,10 @@ class Real:
 
 class RadioChip:
     """What both devices share: the stand-in for the radio, power off and on."""
+    debugged = ()  # the chips, like 'esp32p4', that inside() must reach: gdb's port is open to the whole network then
+    first_tick = {}  # where the counter of FreeRTOS's clock starts on a chip, instead of 0
+    pings = False  # whether the gateway answers them; needs macOS
+
     async def frozen(self):
         return None
 
@@ -205,7 +247,7 @@ class RealBoard(RadioChip, Chip):
             await self.power_on(self.processes[0].port)
         else:
             pins = free_port()
-            chip = Real(self.name, 'esp32c6', f'{RUN}/real_board.bin', f'{WORK}/build/board-real/pb_board.elf',
+            chip = Real(self, 'esp32c6', f'{RUN}/real_board.bin', f'{WORK}/build/board-real/pb_board.elf',
                         '--net', 'user,net=10.0.2.0/24,restrict=yes', '--cosim-tcp', f'127.0.0.1:{pins}')
             chip.log = self.log
             chip.on_line = self.heard
@@ -248,39 +290,44 @@ ROUTER = {
 
 class RealMini(RadioChip, Kvm):
     fault = patched = ''  # what the router does, a word from ROUTER, and what the radio chip's program does now
-    router_fails = False  # whether router() will be needed: gdb's port is open to the whole network then
+    opens = ()  # more of its ports that this computer must reach, like 'tcp:443'; opened[...] is where
     door = None  # the port for MCP, when something stands between the agent and the Mini
 
     def __init__(self, name, radio, address):
         self.fill_in(name, radio, address)
-        self.gdb_free, self.clocks, self.usb = asyncio.Lock(), [], None
+        self.router_free, self.clocks, self.usb = asyncio.Lock(), [], None
 
     async def start(self):
         seen = len(self.log)
         if self.processes:
             await self.power_on(self.processes[0].port)
         else:
-            self.web, self.gdb, *self.cosim = (free_port() for _ in range(4))
+            self.web, *self.cosim = (free_port() for _ in range(3))
+            self.opened = {'tcp:80': self.web, **{port: free_port() for port in self.opens}}
             folder = tempfile.mkdtemp(prefix='pb', dir='/tmp')  # the path of a socket must be short
             socket = f'{folder}/s'
-            c5 = Real(self.name, 'esp32c5', f'{RUN}/real_c5.bin', f'{WORK}/c5/src/slave/build/network_adapter.elf',
+            c5 = Real(self, 'esp32c5', f'{RUN}/real_c5.bin', f'{WORK}/c5/src/slave/build/network_adapter.elf',
                       '--hosted', f'bridge:slave:{socket}', '--cosim-tcp', f'127.0.0.1:{self.cosim[0]}',
-                      *(['--gdb', str(self.gdb)] if self.router_fails else []),
-                      '--net', f'user,net=10.0.2.0/24,restrict=yes,hostfwd=tcp:127.0.0.1:{self.web}-:80')
-            p4 = Real(self.name, 'esp32p4', os.environ.get('PB_REAL_MINI', f'{RUN}/real_mini.bin'), f'{WORK}/mini/build-wifi/jetkvm-mini.elf',
+                      '--net', 'user,net=10.0.2.0/24' + ',restrict=yes' * (not self.pings) + ''.join(
+                          f',hostfwd={port.replace(":", f":127.0.0.1:{here}-:")}' for port, here in self.opened.items()))
+            p4 = Real(self, 'esp32p4', os.environ.get('PB_REAL_MINI', f'{RUN}/real_mini.bin'), f'{WORK}/mini/build-wifi/jetkvm-mini.elf',
                       '--psram-size', '32M', '--hosted', f'bridge:host:{socket}', '--hosted-reset-gpio', '9',
                       '--cosim-tcp', f'127.0.0.1:{self.cosim[1]}')
             self.c5, self.p4, self.socket_folder = c5, p4, folder
             p4.log = self.log
             c5.on_line = self.radio_chip_says
             self.processes = [c5, p4]
-            await c5.launch(hci=True)
+            await c5.launch(hci=True, halted=False)
             self.plug_in(c5.port)
             for _ in range(100):
                 if os.path.exists(socket):
                     break
                 await asyncio.sleep(0.05)
+            # The Mini starts its radio chip once more, and only that start counts.
+            clock = asyncio.create_task(c5.set_clock()) if c5.first_tick else None
             await p4.launch()
+            if clock:
+                await clock
             self.on = True
         await self.online(seen, 300)
 
@@ -294,18 +341,15 @@ class RealMini(RadioChip, Kvm):
     async def router(self, fault=''):
         """From now on the router is 'away', 'refuses' or 'gives no address'; without a word it is as it should be."""
         self.fault = fault
-        async with self.gdb_free:
-            commands, wanted = [f'target remote 127.0.0.1:{self.gdb}'], []
+        async with self.router_free:
+            commands, wanted = [], []
             for name, old, new in ((self.patched, 2, 1), (self.fault, 1, 2)) if self.patched != self.fault else ():
                 if name:
                     place = '{int}((char *)' + ROUTER[name][0] + ')'
                     commands += [f'printf "IS %08x\\n", {place}', f'set {place} = {ROUTER[name][new]}', f'printf "IS %08x\\n", {place}']
                     wanted += [ROUTER[name][old], ROUTER[name][new]]
             if wanted:
-                gdb = await asyncio.create_subprocess_exec(
-                    GDB, '-batch', '-nx', self.c5.elf, *(part for command in (*commands, 'detach') for part in ('-ex', command)),
-                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-                said = (await asyncio.wait_for(gdb.communicate(), 60))[0].decode(errors='replace')
+                said = await self.c5.inside(*commands)
                 if [int(value, 16) for value in re.findall(r'IS (\w+)', said)] != wanted:
                     raise RuntimeError(f'gdb could not change the radio chip: {said[-400:]}')
             self.patched = self.fault
@@ -324,11 +368,14 @@ class RealMini(RadioChip, Kvm):
         if on and self.usb:
             cable = self.usb.devices[0]
             cable.on = True
-            cable.set_up()
-        else:
-            if self.usb:
-                leave(self.usb)
-            self.usb = await self.p4.join(self.cosim[1], UsbCable(on))
+            return cable.set_up()
+        if self.usb:
+            # As soon as the port is free the emulator's own computer takes it. Interrupted in the middle of its first
+            # questions, the emulated port never answers again.
+            seen = len(self.log)
+            leave(self.usb)
+            await self.says('USB Emulation Device" configured', seen, 10)
+        self.usb = await self.p4.join(self.cosim[1], UsbCable(on))
 
     async def online(self, seen, seconds):
         # Without an address in time, the Mini starts its own Wi-Fi setup over Bluetooth and tries again later.
@@ -373,7 +420,7 @@ class RealMini(RadioChip, Kvm):
             'Authorization': f'Bearer {TOKENS[role]}', 'Host': '10.0.2.2'})
         start = time.monotonic()
         try:
-            with urllib.request.urlopen(request, timeout=30) as answer:
+            with urllib.request.urlopen(request, timeout=60 if 'mcp' in path else 30) as answer:  # power_status waits up to 30 s
                 return json.load(answer)
         except urllib.error.HTTPError as error:
             return json.load(error)
@@ -381,10 +428,13 @@ class RealMini(RadioChip, Kvm):
             if time.monotonic() - start > 2:
                 self.log.append((time.monotonic(), f'@SLOW {params.get("name", method)} {time.monotonic() - start:.1f} s'))
 
-    async def ask(self, text):
+    async def ask(self, text, presses=None):
+        """PRESS goes with the number that the Mini gives now, or with an older one."""
         word, _, value = text.partition(' ')
+        if word == 'PRESS' and presses is None:
+            presses = (await self.view()).get('presses', 0)  # JetKVM's own program has none, and ignores it
         name, params = {'SEARCH': ('searchPowerButton', {}), 'PAIR': ('pairPowerButton', {'id': value}),
-                        'PRESS': ('setATXPowerAction', {'action': value})}[word]
+                        'PRESS': ('setATXPowerAction', {'action': value, 'presses': presses})}[word]
         self.taps += word == 'PRESS'
         answer = await asyncio.to_thread(self.call, name, **params)
         self.taps -= word == 'PRESS' and 'error' in answer
@@ -414,7 +464,7 @@ class RealMini(RadioChip, Kvm):
 
 class RealWorld(pairing.World):
     real_kvm = real_board = True
-    router_fails = False
+    debugged, first_tick, opens, pings = (), {}, (), False  # see there
 
     async def fill(self, kvms=1, boards=0, bots=()):
         await super().fill(0, 0, bots)
@@ -424,8 +474,8 @@ class RealWorld(pairing.World):
             f'board{n}', self.radio, f'D0:00:00:00:00:2{n}') for n in range(boards)]
         for board in self.boards:
             board.id = board.address
-        for kvm in self.kvms:
-            kvm.router_fails = self.router_fails
+        for device in (*self.kvms, *self.boards):
+            device.debugged, device.first_tick, device.opens, device.pings = self.debugged, self.first_tick, self.opens, self.pings
         await asyncio.gather(*(item.start() for item in (*self.kvms, *self.boards)))
         return self
 
@@ -439,24 +489,6 @@ class RealWorld(pairing.World):
 
 
 # ---- What only the complete firmware can show ----------------------------
-async def endurance(w):
-    """Every press switches Bluetooth on and off again. The memory must be the same afterwards."""
-    await w.fill(1, 1)
-    kvm, board = w.kvms[0], w.boards[0]
-    expect('pairing', await kvm.pair(board.id, board), 'paired')
-    for number in range(1, PRESSES + 1):
-        expect(f'press {number}', await kvm.press(), 'pressed')
-        expect('count', await w.pressed(), [number])
-    def series(chip, line, name):
-        return [int(re.search(rf' {name}=(\d+)', text)[1]) for _, text in chip.log if line in text]
-    mini, relay = series(kvm, 'press result=', 'internal'), series(board, 'press over', 'memory')
-    for chip, free in ((kvm, mini), (board, relay)):
-        lost = max(free[2:12]) - max(free[-10:])
-        expect(f'{chip.name} lost {lost} bytes, enough to matter', lost > 500, False)
-    return (f'{PRESSES} presses, free: Mini {mini[2]} -> {mini[-1]}, at the lowest {series(kvm, "press result=", "least")[-1]}, '
-            f'board {relay[2]} -> {relay[-1]}, stack left {series(kvm, "press result=", "stack")[-1]}')
-
-
 async def wifi_lost(w):
     """The Mini leaves its Wi-Fi and searches for it again in the middle of a press."""
     await w.fill(1, 1)
@@ -580,12 +612,12 @@ def main():
     RealWorld.real_kvm = 'sim' not in kinds[:1]
     RealWorld.real_board = 'sim' not in kinds[1:2]
     pairing.World = RealWorld
-    vars(pairing).update({name: job for part in (rescue, network) for name, job in vars(part).items()
+    vars(pairing).update({name: job for part in (rescue, network, endure) for name, job in vars(part).items()
                           if asyncio.iscoroutinefunction(job) and job.__module__ == part.__name__})
-    vars(pairing).update(endurance=endurance, wifi_lost=wifi_lost, radio_chip_dies=radio_chip_dies,
+    vars(pairing).update(wifi_lost=wifi_lost, radio_chip_dies=radio_chip_dies,
                          radio_chip_late=radio_chip_late, restart_at_press=restart_at_press)
     pairing.PREFIX = 'real_'
-    pairing.SECONDS.update(network.SECONDS, radio_chip_late=1200)  # the Mini waits ten minutes
+    pairing.SECONDS.update(network.SECONDS, **endure.SECONDS, radio_chip_late=1200)  # the Mini waits ten minutes
     del sys.argv[4:]
     asyncio.run(pairing.main())
 

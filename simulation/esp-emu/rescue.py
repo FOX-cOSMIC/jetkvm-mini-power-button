@@ -5,12 +5,12 @@ import http.client
 import re
 import time
 
-import pairing
 from chips import PRESS_MS, expect
 from pairing import BUSY
 
 STATUS = re.compile(r'presses=(?P<presses>\d+) state=(?P<state>idle|pressing|searching|pairing|no-button) '
-                    r'last=(?P<last>pressed|not-pressed|unclear|refused|none) picture=(?P<picture>yes|no) usb=(?P<usb>[a-z-]+)')
+                    r'last=(?P<last>pressed|not-pressed|unclear|refused|none) picture=(?P<picture>yes|no) usb=(?P<usb>[a-z-]+)'
+                    r'(?: ago=(?P<ago>\d+|none))?')
 SHORT, LONG = PRESS_MS['power-short'], PRESS_MS['power-long']
 
 
@@ -120,23 +120,25 @@ class Proxy:
 class Agent:
     """A script with the two tools that an AI agent has."""
     def __init__(self, kvm, role='control'):
-        self.kvm, self.role, self.calls = kvm, role, 0
+        self.kvm, self.role, self.calls, self.busy = kvm, role, 0, 0
         self.usb = []  # what power_status said about it, in order
-        self.turn = asyncio.Lock()  # the Mini answers one call at a time
 
     async def ask(self, tool, **arguments):
-        """Sends the same call again when no answer comes, as MCP clients do."""
+        """Sends the same call again when no answer comes, as MCP clients do, or when the answer says so."""
         for _ in range(20):
             self.calls += 1
             try:
-                async with self.turn:
-                    return await self.kvm.tool(tool, self.role, **arguments)
+                ok, text = await self.kvm.tool(tool, self.role, **arguments)
+                if ok or 'busy with other API calls' not in text:
+                    return ok, text
+                self.busy += 1
             except (OSError, http.client.HTTPException):
-                await asyncio.sleep(1)
+                pass
+            await asyncio.sleep(1)
         raise TimeoutError(f'{tool}: no answer')
 
-    async def status(self):
-        ok, text = await self.ask('power_status')
+    async def status(self, **arguments):
+        ok, text = await self.ask('power_status', **arguments)
         match = STATUS.match(text)
         expect(f'power_status: {text!r}', bool(ok and match and text.partition('\n')[2]), True)
         self.accepted(match)
@@ -216,9 +218,15 @@ async def mcp_roles(w):
             *((method, role, dict(params), True) for role in ('view', 'control')
               for method, params in (('searchPowerButton', {}), ('pairPowerButton', dict(id=board.id))))):
         expect(f'{method} with {role} is refused', await asyncio.to_thread(refused, method, role, **params), wanted)
-    expect('phase', (await kvm.view())['phase'], 'idle')
+    for role in ('control', 'admin'):
+        answer = await asyncio.to_thread(kvm.call, 'setATXPowerAction', role, action='power-short')
+        expect(f'press with {role} and without the number is refused', 'error' in answer, True)
+    view = await kvm.view()
+    expect('nothing accepted', (view['phase'], view['presses']), ('idle', 0))
     expect('nothing pressed', await w.lengths(), [[]])
-    expect('press with control', 'error' in await asyncio.to_thread(kvm.call, 'setATXPowerAction', 'control', action='power-short'), False)
+    expect('press with control', 'error' in await asyncio.to_thread(
+        kvm.call, 'setATXPowerAction', 'control', action='power-short', presses=0), False)
+    kvm.taps += 1
     expect('its result', (await kvm.idle())['lastPress'], 'pressed')
     expect('presses', await w.lengths(), [[SHORT]])
 
@@ -255,6 +263,39 @@ async def mcp_repeated(w):
                          else text for text in w.proxy.answers)
         expect('answers', answers, ['nothing-pressed', 'started'])
     return fault
+
+
+async def mcp_wait(w):
+    """power_status with a number of seconds answers when something happens, or when they are over."""
+    kvm, _, agent = await paired(w)
+    async def waited(least, most, **arguments):
+        start = time.monotonic()
+        view = await agent.status(**arguments)
+        took = time.monotonic() - start
+        expect(f'{arguments} took {took:.1f} s, not {least} to {most}', least <= took <= most, True)
+        return view
+    await kvm.plug(True)
+    while (view := await agent.status())['usb'] != 'configured':
+        await asyncio.sleep(0.2)
+    expect('no press yet', view['ago'], 'none')
+    await waited(0, 3, wait=0)
+    await waited(18, 25, wait=20)
+    async def computer_off():
+        await asyncio.sleep(4)
+        await kvm.plug(False)
+    w.tasks.append(asyncio.create_task(computer_off()))
+    expect('USB', (await waited(3, 15, wait=30))['usb'] != 'configured', True)
+    await agent.power('press', 0)
+    view = await waited(0, 25, wait=30)
+    expect('after the press', (view['state'], view['last'], int(view['ago']) <= 2), ('idle', 'pressed', True))
+    await asyncio.sleep(10)
+    expect('10 s later', 8 <= int((await agent.status())['ago']) <= 16, True)
+    for wrong in (-1, 31, 1.5, '20', True):
+        ok, text = await agent.ask('power_status', wait=wrong)
+        expect(f'wait={wrong!r}: {text!r}', ok, False)
+    await w.restart(kvm)
+    view = await agent.status()
+    expect('after a restart', (view['presses'], view['last'], view['ago']), (1, 'pressed', 'none'))
 
 
 # ---- 5: when nothing may be pressed ------------------------------------------
@@ -314,32 +355,42 @@ async def mcp_results(w):
 # ---- 7: the rescue ---------------------------------------------------------------
 RESCUES = ('quiet', 'bad radio', 'lost answers', 'doubled calls', 'a person taps as well', 'everything')
 
+async def rescued(w, kvm, agent, computer, case):
+    """Lets the agent rescue the computer once, while something else goes wrong."""
+    everything = case == 'everything'
+    async def person():
+        """Sees the same and does the same, on the page. A tap goes with the number that the person saw, so the Mini refuses
+        it when the agent was faster, and the person looks again."""
+        for wanted, action in (('hangs', 'power-long'), ('off', 'power-short')):
+            while computer.state != wanted:
+                await asyncio.sleep(0.05)
+            while computer.state == wanted:
+                view = await kvm.view()
+                if view['phase'] == 'idle' and computer.state == wanted:
+                    await asyncio.sleep(w.random.choice((0, w.random.uniform(0, 3))))
+                    taps.append(await kvm.ask(f'PRESS {action}', view['presses']))
+    while (await agent.status())['usb'] != 'configured':
+        await asyncio.sleep(0.2)
+    w.weather(**(BUSY if everything or 'radio' in case else {}))
+    w.proxy.faults = {'lost answers': ['lose'], 'doubled calls': ['twice', 'again'], 'everything': ['lose', 'twice', 'again']}.get(case, ())
+    taps, start, somebody = [], time.monotonic(), None
+    if everything or 'person' in case:
+        w.tasks.append(somebody := asyncio.create_task(person()))
+    steps = await agent.rescue()
+    expect('what happened to the computer', computer.did, ['forced off', 'switched on'])
+    expect('the computer', computer.state, 'runs')
+    if somebody:
+        await asyncio.wait_for(somebody, 60)
+    w.proxy.faults = ()
+    w.weather()
+    return (f'{case}: {time.monotonic() - start:.0f} s, {agent.calls} calls, {" ".join(steps)}, '
+            f'USB {" ".join(agent.usb)}' + f', {len(taps)} taps, {taps.count("ok")} accepted' * bool(taps))
+
+
 async def rescue(w):
     """The computer hangs. A script does what an AI agent should do, and it runs again after one long and one short press."""
     case = w.note = RESCUES[w.number % len(RESCUES)]
     kvm, _, agent = await paired(w)
-    computer, everything = Computer(w), case == 'everything'
-    if everything or 'radio' in case:
-        w.weather(**BUSY)
-    async def person():
-        """Sees the same and does the same, on the page's old panel, which sends no number. That page has a line of its own
-        to the Mini. Here the tap has to wait for the agent's call, so the person looks once more before it."""
-        for wanted, action in (('hangs', 'power-long'), ('off', 'power-short')):
-            while computer.state != wanted:
-                await asyncio.sleep(0.05)
-            await asyncio.sleep(w.random.choice((0, w.random.uniform(0, 3))))
-            async with agent.turn:
-                if computer.state == wanted and (await kvm.view())['phase'] == 'idle':
-                    taps.append(await kvm.ask(f'PRESS {action}'))
-    while (await agent.status())['usb'] != 'configured':
-        await asyncio.sleep(0.2)
-    w.proxy.faults = {'lost answers': ['lose'], 'doubled calls': ['twice', 'again'], 'everything': ['lose', 'twice', 'again']}.get(case, ())
-    taps, start = [], time.monotonic()
-    if everything or 'person' in case:
-        w.tasks.append(asyncio.create_task(person()))
-    steps = await agent.rescue()
-    expect('what happened to the computer', computer.did, ['forced off', 'switched on'])
-    expect('the computer', computer.state, 'runs')
+    said = await rescued(w, kvm, agent, Computer(w), case)
     expect('presses', await w.lengths(), [[LONG, SHORT]])
-    return (f'{case}: {time.monotonic() - start:.0f} s, {agent.calls} calls, {" ".join(steps)}, '
-            f'USB {" ".join(agent.usb)}' + f', {len(taps)} taps' * bool(taps))
+    return said
