@@ -104,12 +104,13 @@ simulation/pairing_groups.sh a           # one group of scenarios, a to s
 simulation/all_groups.sh                 # everything, a good hour
 simulation/setup.sh mini esp-emu         # the complete firmware as well; not on a Mac with an Intel chip
 .work/venv/bin/python simulation/esp-emu/real.py relay_quiet 1   # one scenario with it
-simulation/esp-emu/all.sh                # all of them, about half an hour
+simulation/esp-emu/all.sh                # all of them, about two and a half hours; all.sh 1, 2 and 3 are its parts
+.work/venv/bin/python simulation/esp-emu/ai_agent.py ai_rescue 1 # a real AI agent; needs the command `claude` with an account and uses up some of its limit
 .work/venv/bin/python simulation/mistakes.py build   # deliberate mistakes that the tests must notice
 .work/venv/bin/python simulation/mistakes.py run
 ```
 
-Every script ends with 0 only if everything has passed. The test of the panel on a simulated phone runs in a browser; the first lines of [`phonetest.mjs`](jetkvm-mini/phone-test/phonetest.mjs) say how.
+Every script ends with 0 only if everything has passed. While `all.sh` lets routers fail and clocks overflow, the emulator's debugger port is open to your local network: run this at home, not in a public Wi-Fi. The test of the panel on a simulated phone runs in a browser; the first lines of [`phonetest.mjs`](jetkvm-mini/phone-test/phonetest.mjs) say how.
 
 ## Check first on real hardware
 
@@ -132,6 +133,7 @@ In this order, each step before the next:
 - If you reach the KVM through Tailscale, switch the key expiry off for it in Tailscale's admin console. By default, a device has to be signed in again after 180 days and is [no longer reachable](https://tailscale.com/docs/features/access-control/key-expiry) if nobody does that.
 - The KVM asks its router every 10 seconds whether it is still there. If a router that has answered before stays silent for 3 minutes, the KVM leaves the Wi-Fi and joins it again. JetKVM's own firmware waits for the radio chip to report the loss, which in the emulator sometimes never happened.
 - While the button uses Bluetooth, the KVM neither searches for a Wi-Fi nor joins one. So after a failure during a press, it comes back later by the rest of the press and 3 seconds. The reason is a fault in the radio chip's program ([ESP-IDF 19016](https://github.com/espressif/esp-idf/issues/19016)): it can restart when it searches at 5 GHz during a Bluetooth connection.
+- The KVM works on one API call at a time. While one agent waits for a change with `wait`, up to 30 seconds, the calls of others wait too. The MCP client must allow a call to take longer than that.
 - Scripts that call `setATXPowerAction` over `/api/rpc` have to send `presses`, the number from `getPowerButton`. Without it, the KVM does not press.
 - This firmware switches JetKVM's automatic updates off at every start. If you update by hand, you get JetKVM's firmware back and lose the power button.
 - With its default setting (TinyCrypt), ESP-IDF 6.0.2 calculates the shared key wrongly on the Mini's chip, and pairing fails. That is why `sdkconfig.wifi.defaults` has `CONFIG_BT_NIMBLE_CRYPTO_STACK_MBEDTLS=y`.
