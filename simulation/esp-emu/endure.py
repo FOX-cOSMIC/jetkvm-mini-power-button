@@ -85,7 +85,7 @@ def fetch(kvm, path, port='tcp:80', body=None):
 
 async def full_house(w):
     """JetKVM's page in a real browser over HTTPS, a VPN, four MCP clients. Needs node, playwright-core in
-    PB_WORK/node_modules and its browser. The emulator has no HDMI chip, so no picture; the VPN finds no other end."""
+    PB_WORK/node_modules and its browser, or another Chromium in PB_CHROMIUM. The emulator has no HDMI chip, so no picture; the VPN finds no other end."""
     ports = range(50000, 50010)
     w.opens = ('tcp:443', *(f'udp:{port}' for port in ports))
     vpn = w.note = ('WireGuard', 'Tailscale')[w.number % 2]
