@@ -457,7 +457,7 @@ class RealMini(RadioChip, Kvm):
     async def frozen(self):
         """The link between the two emulated chips can lose its place when the radio chip stops in the middle of a message.
         The Mini then stands still for ten seconds each time it reads from that chip, and its clock runs at about a tenth
-        of the usual speed. A program that hangs by itself does not slow the clock. Only since the last start: that sets
+        of the usual speed. With a program that loops by itself, it was still two fifths. Only since the last start: that sets
         the clock back."""
         start = max((number for number, (_, text) in enumerate(self.log) if 'ESP-ROM' in text), default=0)
         clock = [(at, int(match[1]) / 1000) for at, text in self.log[start:] if (match := re.match(r'[IWE] \((\d+)\)', text))]
@@ -465,10 +465,12 @@ class RealMini(RadioChip, Kvm):
         if not before:
             return None
         real, own = (last - first for last, first in zip(clock[-1], before[-1]))
-        if not 0 <= own < real / 3:
+        if not 0 <= own < real / 6:
             return None
-        if any('CPU 0: sdio_read' in text for _, text in self.log[start:]):  # the task that waits there, so no second fault
-            self.may_say = (*self.may_say, 'Task watchdog got triggered')
+        watchdog = 'Task watchdog got triggered'
+        if (sum(watchdog in text for _, text in self.log) ==
+                sum('CPU 0: sdio_read' in text for _, text in self.log[start:])):  # only ever the task that waits there
+            self.may_say = (*self.may_say, watchdog)
         return 'stopped', [self.LINK]
 
     async def close(self):

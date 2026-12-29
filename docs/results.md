@@ -4,7 +4,7 @@ All of this ran in simulations on a Mac on 2026-12-28 and 2026-12-29. **Nothing 
 
 In the full run, four trials failed. The tables show the runs after the corrections.
 
-- One of two trials of `many_rescues`: the test took a normal variation of the free memory for a loss. It now compares the middle values, and still notices a loss of 4 bytes a press.
+- One of two trials of `many_rescues`: the test took a normal variation of the free memory for a loss. The repetition compared the highest values of longer rows of presses. Since then, the test compares the middle values. That was checked on the saved log of the failed trial, where it finds no loss and would notice one of 4 bytes a press.
 - Both trials of `full_house`: the browser that the test needs was not installed where it looked. This happened again in the first repetition, until the test said why.
 - One of three trials of `radio_chip_restarts`: the emulator lost the connection between the Mini's two chips, and the Mini's clock ran at a tenth of its speed. Such a trial is repeated, but the test took the watchdog's message about it for a second fault. In three other trials with the same fault, the Mini restarted itself after three minutes of its own clock and pressed afterwards. One trial of `radio_chip_dies` in the full run met this fault too, and was repeated as intended.
 
@@ -262,5 +262,5 @@ The [second spec](specs/2026-12-28-agent-rescue.md) has 16 checks. Checks 1 to 5
 - Whether the Bot's arm is strong enough and stays where it was stuck, and whether the relay's contact works at the tiny current of a power button.
 - The simulation with the bad radio differs from the devices in two ways. Its chips have one processor core, the Mini's main chip has two. And the relay board gets a radio chip of its own there, on a serial line, while the real one has its radio inside the same chip. The complete firmware has neither difference.
 - What the relay does in the first moments after the board gets power, before its program runs.
-- The long waits ran shortened in the simulation with the bad radio: a day, ten minutes and five minutes became about a minute or less. Only the search through all faults and the test with the late radio chip used the real times.
+- The long waits ran shortened in the simulation with the bad radio: a day, ten minutes and five minutes became about a minute or less. The search through all faults used the real times. With the complete firmware, the three hours without a router ran on clocks up to 40 times as fast, and the clocks of `fifty_days` were set to shortly before they overflow. The other waits there took their real time.
 - How often a press fails where you live. The results show that no failure in them led to a wrong answer or a second press.
