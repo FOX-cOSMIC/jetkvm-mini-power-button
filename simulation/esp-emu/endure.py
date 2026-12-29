@@ -10,6 +10,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from statistics import median
 
 import network
 from chips import expect
@@ -27,13 +28,12 @@ def series(chip, line, name):
 
 
 def leaks(kvm, board, start=2):
-    """Nothing may be lost for good. Counted from one of the first presses, when everything has been used once. One or two
-    packets on their way take 1704 bytes each, so the most in a row of presses counts: with 200 of them, only about every
-    twentieth press finds none on its way."""
+    """Nothing may be lost for good. Counted from one of the first presses, when everything has been used once. Every
+    packet on its way takes 1704 bytes for a moment, so the middle value of a row of presses counts."""
     said = []
     for chip, free in ((kvm, series(kvm, 'press result=', 'internal')), (board, series(board, 'press over', 'memory'))):
         row = max(10, len(free) // 7)
-        lost = max(free[start:start + row]) - max(free[-row:])
+        lost = round(median(free[start:start + row]) - median(free[-row:]))
         expect(f'{chip.name} lost {lost} bytes, enough to matter', lost > 500, False)
         said.append(f'{chip.name} {free[start]} -> {free[-1]}, lost {lost}')
     return (f'free: {"; ".join(said)}; at the lowest {series(kvm, "press result=", "least")[-1]}, '
@@ -141,7 +141,7 @@ async def full_house(w):
     try:
         end = time.monotonic() + 60
         while states[-1:] != ['connected']:
-            expect(f'the page in time: {states[-5:]}', time.monotonic() < end, True)
+            expect(f'the page in time: {states[-40:]}', page.returncode is None and time.monotonic() < end, True)
             await asyncio.sleep(0.5)
         others += [asyncio.create_task(job) for job in (
             sample(), *(client(port, 'power_status') for port in ('tcp:80', 'tcp:443') for _ in range(2)))]

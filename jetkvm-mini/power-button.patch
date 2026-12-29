@@ -4970,10 +4970,10 @@ index 7d4ec82..d1d4ab8 100644
        )}
 diff --git a/frontend/jetkvm-ui/src/components/extensions/PowerButtonSetup.tsx b/frontend/jetkvm-ui/src/components/extensions/PowerButtonSetup.tsx
 new file mode 100644
-index 0000000..57c1475
+index 0000000..c9dbf39
 --- /dev/null
 +++ b/frontend/jetkvm-ui/src/components/extensions/PowerButtonSetup.tsx
-@@ -0,0 +1,343 @@
+@@ -0,0 +1,355 @@
 +import { useCallback, useEffect, useState } from "react";
 +import { create } from "zustand";
 +import { createJSONStorage, persist } from "zustand/middleware";
@@ -5015,6 +5015,7 @@ index 0000000..57c1475
 +  accepted: boolean;
 +  over: boolean;
 +  result: string;
++  shown?: number; // the KVM's presses on the screen at a tap that was held back without a connection
 +}
 +
 +const REQUEST_MS = 10_000; // so long an answer may take
@@ -5037,6 +5038,10 @@ index 0000000..57c1475
 +const STATE_TIMEOUT_MS = 30_000; // on a slow line a late state is better than none
 +const STATE_OLD_MS = 5000; // the page may have slept, and somebody else pressed or paired meanwhile
 +
++/** Why a tap on an old view was not sent. A smaller number: the KVM restarted and had not saved the last presses. */
++const heldBack = (shown: number, now: number) =>
++  now > shown ? "somebody-else" : now < shown ? "unclear" : "not-pressed";
++
 +/** What is left of a tap once the KVM told its state after it. */
 +function follow(tap: Tap & { settled: number }, now: PowerButton): Tap | null {
 +  const counted = now.presses > tap.before;
@@ -5046,8 +5051,14 @@ index 0000000..57c1475
 +  if (tap.over) {
 +    // After ten minutes nothing is shown any more. The tap stays: the KVM may keep the result of an
 +    // earlier press for longer than that, because it counts anew after a restart.
-+    const result = Date.now() - tap.settled < RESULT_KEPT_MS ? tap.result : "";
-+    return { ...tap, result, before: Math.min(tap.before, now.presses) };
++    const kept = Date.now() - tap.settled < RESULT_KEPT_MS;
++    const known = tap.shown === undefined ? tap.result : heldBack(tap.shown, now.presses);
++    return {
++      ...tap,
++      result: kept ? known : "",
++      shown: undefined,
++      before: Math.min(tap.before, now.presses),
++    };
 +  }
 +  // Same number: the tap never arrived. A smaller one: the KVM could not save the last ones.
 +  const same = now.presses === tap.before && !tap.accepted;
@@ -5119,7 +5130,8 @@ index 0000000..57c1475
 +          before: Number.MAX_SAFE_INTEGER,
 +          settled: Date.now(),
 +          over: true,
-+          result: now && now.presses !== state.presses ? "somebody-else" : "not-pressed",
++          result: heldBack(state.presses, now?.presses ?? state.presses),
++          shown: now ? undefined : state.presses,
 +        });
 +        if (now) return;
 +        const error = m.power_button_no_connection();
