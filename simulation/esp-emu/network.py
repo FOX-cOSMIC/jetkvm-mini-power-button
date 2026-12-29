@@ -8,7 +8,7 @@ import time
 from chips import expect
 
 SECONDS = {'router_away': 1500, 'router_late': 900, 'router_refuses': 1200, 'no_address': 1200, 'short_failures': 900,
-           'radio_chip_restarts': 1800, 'dead_link': 1300, 'wifi_and_press': 900}
+           'radio_chip_restarts': 1800, 'dead_link': 1300, 'wifi_and_press': 900, 'driver_spins': 1500}
 BACK = 180  # s, so long may it take after the router is as it should be
 DEAD = 360  # s, so long may it take when nothing tells the Mini that its connection is dead
 
@@ -55,8 +55,8 @@ def clashes(kvm, since=0):
     return found
 
 
-async def ready(w):
-    w.debugged = ('esp32c5',)
+async def ready(w, debugged='esp32c5'):
+    w.debugged = (debugged,)
     await w.fill(1, 1)
     kvm, board = w.kvms[0], w.boards[0]
     expect('pairing', await kvm.pair(board.id, board), 'paired')
@@ -246,6 +246,25 @@ async def wifi_and_press(w):
 
 
 # ---- 11: the radio chip ---------------------------------------------------------------
+async def driver_spins(w):
+    """The driver of the radio chip reads without a pause and keeps a processor core to itself. The task that watches the
+    chip does not run any more either, and only the one with the highest priority can restart the Mini."""
+    kvm, _ = await ready(w, 'esp32p4')
+    kvm.may_restart, kvm.may_say = 1, ('Task watchdog got triggered',)
+    seen = len(kvm.log)
+    # gdb sends the driver's task into a loop that LVGL has for its own errors: the instruction "j ." (0xa001)
+    loop = '((long)&lv_obj_add_state + 2)'
+    said = await kvm.p4.inside(f'printf "IS %x\\n", *(unsigned short *){loop}', 'break hosted_sdio_wait_slave_intr', 'continue',
+                               f'set var $pc = {loop}', 'delete')
+    expect(f'gdb: {said[-400:]}', 'IS a001' in said and 'hosted_sdio_wait_slave_intr' in said.partition('IS a001')[2], True)
+    # after three minutes of its own clock; with a core that never rests, the emulator is slower than a real chip
+    await kvm.says('nobody watches the radio chip any more', seen, 1000)
+    await kvm.view(120)
+    expect('press afterwards', await kvm.press(), 'pressed')
+    expect('presses', (await w.lengths())[0], [500])
+    return f'{count(kvm, "ESP-ROM", seen)} start by itself'
+
+
 async def radio_chip_restarts(w):
     """Five times in a row, each time as soon as the Mini is back or before that."""
     kvm, _ = await ready(w)

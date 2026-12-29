@@ -27,10 +27,13 @@ def series(chip, line, name):
 
 
 def leaks(kvm, board, start=2):
-    """Nothing may be lost for good. Counted from one of the first presses, when everything has been used once."""
+    """Nothing may be lost for good. Counted from one of the first presses, when everything has been used once. One or two
+    packets on their way take 1704 bytes each, so the most in a row of presses counts: with 200 of them, only about every
+    twentieth press finds none on its way."""
     said = []
     for chip, free in ((kvm, series(kvm, 'press result=', 'internal')), (board, series(board, 'press over', 'memory'))):
-        lost = max(free[start:start + 10]) - max(free[-10:])
+        row = max(10, len(free) // 7)
+        lost = max(free[start:start + row]) - max(free[-row:])
         expect(f'{chip.name} lost {lost} bytes, enough to matter', lost > 500, False)
         said.append(f'{chip.name} {free[start]} -> {free[-1]}, lost {lost}')
     return (f'free: {"; ".join(said)}; at the lowest {series(kvm, "press result=", "least")[-1]}, '
@@ -153,7 +156,8 @@ async def full_house(w):
         connected = states[-1]
     finally:
         going = False
-        page.kill()
+        if page.returncode is None:
+            page.kill()
         await asyncio.wait(others, timeout=60)
     for job in others:
         job.result()

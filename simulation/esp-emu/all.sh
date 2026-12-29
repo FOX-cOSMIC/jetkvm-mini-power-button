@@ -22,7 +22,7 @@ go mcp_repeated 3 1; go mcp_results 1 1; go rescue 12 1; wait
 # the router fails, and the Mini has to come back
 go router_away 3 1; go router_late 2 1; go wifi_and_press 4 1; wait
 go router_refuses 2 1; go no_address 2 1; go short_failures 3 1; wait
-go radio_chip_restarts 3 3; wait
+go radio_chip_restarts 3 3; go driver_spins 1 1; wait
 fi
 if part 3; then
 # what shows only after a long time or with much to do at once

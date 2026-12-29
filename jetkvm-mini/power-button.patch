@@ -4476,7 +4476,7 @@ index d15d097..b234bce 100644
  ### Web UI only
  
 diff --git a/frontend/jetkvm-ui/localization/messages/de.json b/frontend/jetkvm-ui/localization/messages/de.json
-index a72425e..05f0050 100644
+index a72425e..9d957bd 100644
 --- a/frontend/jetkvm-ui/localization/messages/de.json
 +++ b/frontend/jetkvm-ui/localization/messages/de.json
 @@ -229,7 +229,7 @@
@@ -4505,7 +4505,7 @@ index a72425e..05f0050 100644
      "general_auto_update_title": "Automatische Updates",
      "general_check_for_stable_updates": "Herabstufung",
      "general_check_for_updates": "Nach Updates suchen",
-@@ -1312,6 +1313,43 @@
+@@ -1312,6 +1313,44 @@
      "peer_connection_error": "Verbindungsfehler",
      "peer_connection_failed": "Verbindung fehlgeschlagen",
      "peer_connection_new": "Verbinden",
@@ -4542,6 +4542,7 @@ index a72425e..05f0050 100644
 +    "power_button_signal_medium": "Mittleres Signal",
 +    "power_button_signal_strong": "Starkes Signal",
 +    "power_button_signal_weak": "Schwaches Signal",
++    "power_button_somebody_else": "Nicht gesendet: Jemand anderes hat inzwischen die Power-Taste benutzt. Der Computer startet vielleicht, prüfe also zuerst das Bild im KVM.",
 +    "power_button_unclear": "Unklar, ob gedrückt wurde. Ein zweiter Druck könnte den Computer wieder ausschalten. Prüfe zuerst das Bild des Computers im KVM.",
 +    "power_button_update_description": "Die offizielle Firmware von JetKVM hat keine Power-Taste über Bluetooth. Nach dem Update kannst du den Computer von hier aus nicht mehr ein- oder ausschalten. Die Power-Taste bekommst du nur zurück, wenn jemand vor Ort den KVM per Kabel an einen Computer anschließt.",
 +    "power_button_update_title": "Dieses Update entfernt die Power-Taste",
@@ -4550,7 +4551,7 @@ index a72425e..05f0050 100644
      "public_ip_card_header": "Öffentliche IP-Adressen",
      "public_ip_card_refresh": "Aktualisieren",
 diff --git a/frontend/jetkvm-ui/localization/messages/en.json b/frontend/jetkvm-ui/localization/messages/en.json
-index 6e2071f..ac83914 100644
+index 6e2071f..4fabf85 100644
 --- a/frontend/jetkvm-ui/localization/messages/en.json
 +++ b/frontend/jetkvm-ui/localization/messages/en.json
 @@ -560,6 +560,7 @@
@@ -4561,7 +4562,7 @@ index 6e2071f..ac83914 100644
      "general_auto_update_title": "Automatic updates",
      "general_check_for_stable_updates": "Downgrade",
      "general_check_for_updates": "Check for updates",
-@@ -1339,6 +1340,43 @@
+@@ -1339,6 +1340,44 @@
      "peer_connection_error": "Connection error",
      "peer_connection_failed": "Connection failed",
      "peer_connection_new": "Connecting",
@@ -4598,6 +4599,7 @@ index 6e2071f..ac83914 100644
 +    "power_button_signal_medium": "Fair signal",
 +    "power_button_signal_strong": "Strong signal",
 +    "power_button_signal_weak": "Weak signal",
++    "power_button_somebody_else": "Your press wasn't sent: someone else used the power button in the meantime. The computer may be starting, so first check its screen in the KVM.",
 +    "power_button_unclear": "Not sure it was pressed. A second press could switch the computer off again, so first check its screen in the KVM.",
 +    "power_button_update_description": "JetKVM's own firmware doesn't have it. Afterwards, you can no longer switch the computer on or off from here. To get it back, someone on site has to connect the KVM to a computer with a cable.",
 +    "power_button_update_title": "This update removes the power button",
@@ -4968,10 +4970,10 @@ index 7d4ec82..d1d4ab8 100644
        )}
 diff --git a/frontend/jetkvm-ui/src/components/extensions/PowerButtonSetup.tsx b/frontend/jetkvm-ui/src/components/extensions/PowerButtonSetup.tsx
 new file mode 100644
-index 0000000..8a3bb58
+index 0000000..57c1475
 --- /dev/null
 +++ b/frontend/jetkvm-ui/src/components/extensions/PowerButtonSetup.tsx
-@@ -0,0 +1,342 @@
+@@ -0,0 +1,343 @@
 +import { useCallback, useEffect, useState } from "react";
 +import { create } from "zustand";
 +import { createJSONStorage, persist } from "zustand/middleware";
@@ -5110,14 +5112,14 @@ index 0000000..8a3bb58
 +      setTap({ ...tap, before: Number.MAX_SAFE_INTEGER, settled: null });
 +      const now = await refresh(REQUEST_MS);
 +      // Another button than the one on the screen, or somebody else has pressed: the computer may be doing something
-+      // else by now. The panel shows the new state, and waits for a new tap
++      // else by now. The panel says so, and waits for a new tap
 +      if (!now || now.button?.id !== state.button?.id || now.presses !== state.presses) {
 +        setTap({
 +          ...tap,
 +          before: Number.MAX_SAFE_INTEGER,
 +          settled: Date.now(),
 +          over: true,
-+          result: "not-pressed",
++          result: now && now.presses !== state.presses ? "somebody-else" : "not-pressed",
 +        });
 +        if (now) return;
 +        const error = m.power_button_no_connection();
@@ -5175,6 +5177,7 @@ index 0000000..8a3bb58
 +  pressed: m.power_button_pressed,
 +  "not-pressed": m.power_button_not_pressed,
 +  unclear: m.power_button_unclear,
++  "somebody-else": m.power_button_somebody_else,
 +  "wrong-mode": m.power_button_wrong_mode,
 +  "battery-empty": m.power_button_battery_empty,
 +  password: m.power_button_password,
