@@ -457,8 +457,10 @@ class RealMini(RadioChip, Kvm):
     async def frozen(self):
         """The link between the two emulated chips can lose its place when the radio chip stops in the middle of a message.
         The Mini then stands still for ten seconds each time it reads from that chip, and its clock runs at about a tenth
-        of the usual speed. A program that hangs by itself does not slow the clock."""
-        clock = [(at, int(match[1]) / 1000) for at, text in self.log if (match := re.match(r'[IWE] \((\d+)\)', text))]
+        of the usual speed. A program that hangs by itself does not slow the clock. Only since the last start: that sets
+        the clock back."""
+        start = max((number for number, (_, text) in enumerate(self.log) if 'ESP-ROM' in text), default=0)
+        clock = [(at, int(match[1]) / 1000) for at, text in self.log[start:] if (match := re.match(r'[IWE] \((\d+)\)', text))]
         before = [one for one in clock if one[0] <= clock[-1][0] - 60]
         if not before:
             return None
