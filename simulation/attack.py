@@ -4,7 +4,7 @@ from bumble import hci
 from bumble.core import UUID, ProtocolError
 from bumble.device import Device, Peer
 from bumble.host import Host
-from chips import PRESS_MS, SLACK_MS, Chip, VirtualChip, relay_presses
+from chips import PRESS_MS, Chip, VirtualChip, fits, relay_presses
 from paths import RUN
 from radio import Radio
 
@@ -51,7 +51,7 @@ async def main():
         except ProtocolError as e: error = e.error_code
         await asyncio.sleep(0.9)
         seen = relay_presses(board, since)
-        check(name, error == expected and len(seen) == count and all(abs(ms - PRESS_MS['power-short']) <= SLACK_MS for ms in seen),
+        check(name, error == expected and len(seen) == count and all(fits(ms, PRESS_MS['power-short']) for ms in seen),
               f'answer 0x{error:02x}, presses {seen}')
 
     await attempt('wrong key', message(await nonce(), key=os.urandom(16)), 0x80, 0)

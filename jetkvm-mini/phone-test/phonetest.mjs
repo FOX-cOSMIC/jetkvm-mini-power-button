@@ -384,7 +384,8 @@ await wait(12000);
 check("an old view, no connection: not pressed", await seen("power_button_not_pressed"));
 await set("net.lose", "");
 await wait(35000);
-check("the press of somebody else is not taken for it", await seen("power_button_not_pressed"));
+check("the press of somebody else is not taken for it", await seen("power_button_somebody_else"));
+check("nor does the page call to try again after it", !(await seen("power_button_not_pressed")));
 await set("mini.presses", 6);
 await wait(1500);
 check("but the next one of somebody else is shown", await seen("power_button_pressed"));
@@ -401,6 +402,20 @@ await tap();
 await wait(35000); // the question from before is given up only then
 check("an old view, but a connection: pressed once", (await presses()) === 7);
 check("an old view, but a connection: confirmed", await seen("power_button_pressed"));
+await set("net.lose", "all");
+await wait(8000);
+await set("mini.presses", 8);
+await set("net.lose", "");
+check("an old view, and somebody else has pressed: nothing sent", (await tap()) === "");
+check("an old view, and somebody else has pressed: says so", await seen("power_button_somebody_else"));
+check("an old view, and somebody else has pressed: no call to try again", !(await seen("power_button_not_pressed")));
+check("an old view, and somebody else has pressed: not pressed again", (await presses()) === 8);
+await set("net.lose", "all");
+await wait(8000);
+await set("mini.presses", 7); // the KVM restarted and had not saved the last press
+await set("net.lose", "");
+check("an old view, and a smaller number: nothing sent", (await tap()) === "");
+check("an old view, and a smaller number: unclear", await seen("power_button_unclear"));
 
 // The KVM keeps a result for ten minutes, but counts anew when it restarts, so it may keep it longer than the page
 await open(OLD);

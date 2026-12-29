@@ -23,9 +23,11 @@ for what in "$@"; do
       done ;;
     board) idf "$repo/firmware/relay-board" "$PB_WORK/build/board-real" board_real -D SDKCONFIG_DEFAULTS=sdkconfig.real -D IDF_TARGET=esp32c6 ;;
     mini)
-      if [ ! -e "$PB_WORK/mini/frontend/jetkvm-ui/dist-p4" ]; then
-        (cd "$PB_WORK/mini/frontend/jetkvm-ui" && HUSKY=0 npm ci && npm run build:device -- --outDir dist-p4)
-      fi
+      # the page, when it is not built yet or was changed since
+      (cd "$PB_WORK/mini/frontend/jetkvm-ui"
+       if [ ! -e dist-p4 ] || [ -n "$(find src localization/messages -type f -newer dist-p4)" ]; then
+         HUSKY=0 npm ci && npm run build:device -- --outDir dist-p4
+       fi)
       log=$PB_WORK/run/build_mini.log
       echo "building $log"
       mini() { (cd "$PB_WORK/mini" && idf.py -B build-wifi -DJETKVM_BOARD_VARIANT=wifi build > "$log" 2>&1); }

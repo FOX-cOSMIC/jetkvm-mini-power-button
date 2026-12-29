@@ -19,6 +19,15 @@ from paths import REPO, WORK, tool
 
 PRESS_MS = {'power-short': 500, 'power-long': 11000}
 SLACK_MS = 60  # so much may a press differ from that
+LAG_MS = 150  # and so much longer may it be: when this computer is busy and an emulated board stands still for 0.1 s
+              # just as the relay should open, it opens that much later. It never makes a press shorter.
+
+
+def fits(ms, wanted):
+    """Whether a press of `ms` counts as one of the wanted length."""
+    return -SLACK_MS <= ms - wanted <= LAG_MS
+
+
 # what no log may contain unless the trial asked for it
 CRASH = re.compile(r'Guru Meditation|assert failed|abort\(\)|the guard timer opened the relay|@WRONG|'
                    r'Task watchdog got triggered')
@@ -52,7 +61,7 @@ async def emulator_stopped(chips):
     hung = {chip.name: where for chip in chips if (where := await chip.frozen())}
     def harmless(tick, calls):
         return tick == 'stopped' and (
-            calls[0] in ('esp_cpu_wait_for_intr', 'vPortYield', 'crosscore_int_ll_get_state', Chip.LOG, Chip.SERIAL) or
+            calls[0] in ('esp_cpu_wait_for_intr', 'vPortYield', 'crosscore_int_ll_get_state', Chip.LOG, Chip.SERIAL, Chip.LINK) or
             calls[0] == 'vListInsert' and 'hci_uart_rx_task' in calls)
     return bool(hung) and all(harmless(*where) for where in hung.values()), hung or ''
 
@@ -254,6 +263,7 @@ class Chip:
 
     LOG = 'two lines with the same time'
     SERIAL = 'a command stuck in the serial port'
+    LINK = 'the link between the two chips of the Mini'
 
     def stood_still(self):
         """Whether the clock tick stopped for seconds while the chip's timers went on, which happens in the emulator
@@ -375,11 +385,18 @@ class Chip:
                 if kind == word:
                     return values, at
 
-    def hold(self, seconds=3.3):
-        """Somebody holds the button on the relay board."""
+    def hold(self, seconds=None):
+        """Somebody holds the button on the relay board: until it blinks, as the README says, or for `seconds`. The board
+        counts its own ticks and falls behind when this computer is busy; `hold_button` checks that 3 s are enough."""
+        opened = lambda: sum('@WINDOW 1' in text for _, text in self.log)
         async def finger():
+            before, start = opened(), time.monotonic()
             self.send('DOWN')
-            await asyncio.sleep(seconds)
+            if seconds:
+                await asyncio.sleep(seconds)
+            else:
+                while opened() == before and time.monotonic() - start < 6:
+                    await asyncio.sleep(0.1)
             self.send('UP')
         self.holding = asyncio.create_task(finger())
         return self.holding

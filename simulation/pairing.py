@@ -19,7 +19,7 @@ from bumble.device import Device, Peer
 from bumble.gatt import Characteristic, CharacteristicValue, Service
 from bumble.host import Host
 
-from chips import (PRESS_MS, SLACK_MS, Chip, Kvm, Loss, VirtualChip, emulator_stopped, excusable, expect, relay_presses)
+from chips import (PRESS_MS, Chip, Kvm, Loss, VirtualChip, emulator_stopped, excusable, expect, fits, relay_presses)
 from paths import RUN
 from radio import Radio
 
@@ -173,7 +173,7 @@ class World:
         while time.monotonic() < end and any(button.busy() for button in (*self.boards, *self.bots)):
             await asyncio.sleep(0.05)
         def rounded(ms):
-            return next((wanted for wanted in PRESS_MS.values() if ms is not None and abs(ms - wanted) <= SLACK_MS), ms)
+            return next((wanted for wanted in PRESS_MS.values() if ms is not None and fits(ms, wanted)), ms)
         return [[rounded(ms) for ms in one] for one in (*map(relay_presses, self.boards), *(b.presses for b in self.bots))]
 
     async def pressed(self):
@@ -997,7 +997,7 @@ async def finger_odd(w):
         if 'late' in w.note:
             w.radio.lose_links(bot.controller)  # or the arm would be down for the whole time before the finger knows
     expect('press', await pressing, wanted)
-    done = [3000 if abs(ms - 3000) < SLACK_MS else ms for ms in (await w.lengths())[0]]
+    done = [3000 if fits(ms, 3000) else ms for ms in (await w.lengths())[0]]
     if lengths is None:  # the arm went up with the link
         expect('one press that was too short', len(done) == 1 and done[0] < LONG, True)
     else:
@@ -1096,7 +1096,7 @@ async def guard_timer(w):
     board.may_restart, board.may_say = 1, ('the guard timer opened the relay',)
     said = await kvm.press()
     (held,), = await w.lengths()
-    expect(f'opened after {held} ms', abs(held - 800) <= SLACK_MS, True)
+    expect(f'opened after {held} ms', fits(held, 800), True)
     expect('press', said, 'unclear')
     expect('starts of the board', board.starts(), 2)
     expect('next press', await kvm.press('power-long'), 'pressed')

@@ -5,6 +5,7 @@
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #define JETKVM_POWER_BUTTON_JSON_MAX 1536
 
@@ -25,6 +26,20 @@ const char *jetkvm_power_button_search(void);
 const char *jetkvm_power_button_pair(const char *id);
 /* "power-short" or "power-long". */
 const char *jetkvm_power_button_press(const char *action);
+/* The same for a caller that may send its call twice, such as an AI agent:
+ * presses only while the number of presses is still the one it has read. A
+ * refused call changes nothing. */
+const char *jetkvm_power_button_press_once(const char *action, uint32_t presses);
+
+typedef struct {
+    bool paired;
+    const char *phase; /* as below */
+    uint32_t presses;
+    char last_press[16]; /* empty while it presses */
+    int32_t seconds_ago; /* since last_press; -1: none, or it ended before the KVM started */
+    const char *action; /* of the running press or of last_press: "power-short" or "power-long". NULL: no press, or from before the KVM started */
+} jetkvm_power_button_state_t;
+void jetkvm_power_button_state(jetkvm_power_button_state_t *state);
 
 /* What the panel shows, as JSON:
  * {"phase":"idle|searching|pairing|pressing","presses":0,"lastPress":"...","lastSetup":"...",

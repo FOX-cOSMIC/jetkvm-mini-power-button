@@ -57,11 +57,16 @@ static char panel[JETKVM_POWER_BUTTON_JSON_MAX];
 
 struct call { const char *(*run)(const char *); const char *arg, *error; bool over; };
 static struct call call;
+static struct { const char *action; int life; } accepted; /* the last press that the KVM has accepted */
 
 static void call_task(void *arg)
 {
     (void)arg;
     call.error = call.run(call.arg);
+    if (call.error == NULL && call.arg != NULL && strncmp(call.arg, "power-", 6) == 0) {
+        accepted.action = call.arg;
+        accepted.life = sim.device[KVM].life;
+    }
     call.over = true;
 }
 
@@ -81,10 +86,58 @@ static const char *ask_kvm(const char *(*run)(const char *), const char *arg)
     return call.error;
 }
 
+/* An agent has no clock: what the KVM says about the time since the last press
+ * has to be right, or that it does not know. Compared at every look with what
+ * the looks before have seen. */
+static struct { uint32_t presses; int life; int64_t at, from, to; } clock_seen; /* the press ended between from and to; to 0: nobody saw it */
+static void check_seconds(void)
+{
+    jetkvm_power_button_state_t state;
+    jetkvm_power_button_state(&state);
+    const int life = sim.device[KVM].life;
+    const bool result = strcmp(state.phase, "idle") == 0 && state.last_press[0] != '\0';
+    const bool restarted = life != clock_seen.life, counted = state.presses != clock_seen.presses;
+    if (!result && state.seconds_ago != -1) broken("%d seconds since a press without a result", (int)state.seconds_ago);
+    if (strcmp(state.phase, "pressing") == 0) {
+        clock_seen.to = 0;
+        clock_seen.from = sim.now;
+    } else if (result && restarted && !counted) {
+        clock_seen.to = clock_seen.from = -1; /* from before the restart */
+    } else if (result && !restarted && (counted || clock_seen.to == 0)) {
+        clock_seen.from = counted ? clock_seen.at : clock_seen.from;
+        clock_seen.to = sim.now;
+    } else if (restarted) {
+        clock_seen.to = -2; /* pressed and started again since the last look: either can be right */
+    }
+    if (result && clock_seen.to == -1 && state.seconds_ago != -1) broken("%d seconds since a press before a restart", (int)state.seconds_ago);
+    if (result && clock_seen.to > 0 && (state.seconds_ago < 0 || state.seconds_ago * 1000LL > sim.now - clock_seen.from + 1000 ||
+                                        state.seconds_ago * 1000LL < sim.now - clock_seen.to - 1000)) {
+        broken("%d seconds since a press that ended %d to %d seconds ago", (int)state.seconds_ago,
+               (int)((sim.now - clock_seen.to) / 1000), (int)((sim.now - clock_seen.from) / 1000));
+    }
+    clock_seen.presses = state.presses;
+    clock_seen.life = life;
+    clock_seen.at = sim.now;
+}
+
+/* The same for the action of that press. */
+static void check_action(void)
+{
+    jetkvm_power_button_state_t state;
+    jetkvm_power_button_state(&state);
+    const bool press = strcmp(state.phase, "pressing") == 0 || state.last_press[0] != '\0';
+    const char *right = press && accepted.life == sim.device[KVM].life ? accepted.action : NULL;
+    if (right == NULL ? state.action != NULL : state.action == NULL || strcmp(state.action, right) != 0) {
+        broken("the last press was %s, but the KVM says %s", right ? right : "not known", state.action ? state.action : "nothing");
+    }
+}
+
 static const char *describe(const char *unused)
 {
     (void)unused;
     jetkvm_power_button_describe(panel, sizeof(panel));
+    check_seconds();
+    check_action();
     return NULL;
 }
 static void look(void) { do (void)ask_kvm(describe, NULL); while (!call.over && sim.wrong[0] == '\0'); }
@@ -184,6 +237,7 @@ static void tap(const char *action)
     if (!finger && !sim.grave && !is("pressed") && board == sim.device[BOARD].life) {
         broken("no serious fault, but the press fails: %s", answer);
     }
+    if (!finger && plan.count == 1 && sim.result_lost && !is("pressed")) broken("a flash that takes nothing keeps the owner from his button");
     judge();
 }
 
@@ -409,6 +463,59 @@ static void failed_board_and_back(const char *first, const char *second)
 static void failed_board_then_finger(void) { failed_board_and_back(OTHER_ID, FINGER_ID); }
 static void finger_then_failed_board(void) { failed_board_and_back(FINGER_ID, OTHER_ID); }
 
+/* An AI agent names the number of presses it has read. Its call arrives twice,
+ * and because no answer comes back it sends it once more after the press, and
+ * again after a restart of the KVM. All of them together press once at most. */
+static uint32_t agent_read;
+static const char *press_once(const char *action) { return jetkvm_power_button_press_once(action, agent_read); }
+
+static void agent_calls(const char *action)
+{
+    char before[32];
+    const int count = tap_number(), life = sim.device[KVM].life;
+    (void)snprintf(before, sizeof(before), "%s", shown("lastPress"));
+    say("the agent sends %s, %u", action, (unsigned)agent_read);
+    const char *error = ask_kvm(press_once, action);
+    const int now = tap_number();
+    if (life != sim.device[KVM].life || !call.over) return;
+    if (error == NULL && (count != (int)agent_read || now != count + 1)) broken("a call with %u is accepted at %d", (unsigned)agent_read, count);
+    if (error != NULL && now != count) broken("a refused call counts");
+    if (error != NULL && strstr(panel, "\"phase\":\"idle\"") != NULL && strcmp(shown("lastPress"), before) != 0) {
+        broken("a refused call changes the last result from \"%s\"", before);
+    }
+}
+
+static void agent_waits(void)
+{
+    if (!wait_for("\"phase\":\"idle\"", PATIENCE_MS)) broken("the KVM stays busy with a press");
+    (void)snprintf(answer, sizeof(answer), "%s", tap_number() > (int)agent_read ? shown("lastPress") : "not-accepted");
+    say("the agent reads \"%s\"", answer);
+    judge();
+}
+
+static void agent(const char *action)
+{
+    finger = has_button(FINGER_ID);
+    wanted_ms = strcmp(action, "power-long") == 0 ? FORCE_MS : 500;
+    sim.presses = 0;
+    agent_read = (uint32_t)tap_number();
+    sim.faulty = true;
+    agent_calls(action);
+    agent_calls(action);
+    agent_waits();
+    agent_calls(action);
+    agent_waits();
+    calm();
+    sim_unplug();
+    (void)sim_run(CALM_MS, kvm_on);
+    agent_calls(action);
+    agent_waits();
+    if (sim.wrong[0] == '\0' && sim.presses == 0 && !sim.grave) broken("the agent's press never happens");
+    next_press_works();
+}
+static void agent_short(void) { agent("power-short"); }
+static void agent_long(void) { agent("power-long"); }
+
 static void finger_tap(void) { sim.finger_there = true; one_tap(); }
 static void finger_two_taps(void) { sim.finger_there = true; long_then_short(); }
 
@@ -498,6 +605,8 @@ static const struct scenario { const char *name; void (*play)(void); int paired,
     { "a stranger connects and stays", stranger, RELAY, 3 },
     { "a press as the last result goes", tap_as_a_result_goes, RELAY, 3 },
     { "a day later", a_day, RELAY, 3 },
+    { "an agent sends its short press again and again", agent_short, RELAY, 2 },
+    { "an agent sends its long press again and again", agent_long, RELAY, 2 },
 };
 #define COUNT (sizeof(SCENARIOS) / sizeof(SCENARIOS[0]))
 
@@ -514,6 +623,8 @@ static void play(const struct scenario *scenario)
     sim_begin(&start[scenario->paired][KVM], &start[scenario->paired][BOARD], (uint64_t)scenario->paired);
     steps = 0;
     hesitation_ms = 0;
+    memset(&clock_seen, 0, sizeof(clock_seen));
+    clock_seen.life = accepted.life = -1;
     scenario->play();
     runs++;
 }

@@ -1,10 +1,10 @@
 """Makes flash images for Espressif's emulator from the builds as they are.
 
-usage: seed.py mini      the Mini: our firmware, a known test Wi-Fi, one API token
+usage: seed.py mini      the Mini: our firmware, a known test Wi-Fi, an API token for each role
        seed.py c5        the Mini's radio chip
        seed.py board     the relay board
 Each writes run/real_<name>.bin.
-The Wi-Fi is the emulator's own (myssid); the token is only for these images.
+The Wi-Fi is the emulator's own (myssid); the tokens are only for these images.
 """
 import hashlib
 import os
@@ -17,7 +17,7 @@ import zlib
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from paths import RUN, WORK  # noqa: E402
 
-TOKEN = 'jk_' + '5a' * 24
+TOKENS = {'admin': 'jk_' + '5a' * 24, 'control': 'jk_' + '6a' * 24, 'view': 'jk_' + '7a' * 24}
 BUILDS = {'mini': (f'{WORK}/mini/build-wifi', 16 << 20), 'c5': (f'{WORK}/c5/src/slave/build', 4 << 20),
           'board': (f'{WORK}/build/board-real', 4 << 20)}
 NVS_AT, NVS_SIZE = 0xC20000, 0x40000
@@ -31,10 +31,13 @@ def networks(name=b'myssid', password=b'mypassword'):
 
 
 def api_access():
-    """api_record_t with one admin token."""
-    token = struct.pack('<17s65s65sB32s', b'0123456789abcdef', b'Test', b'Test', 3, hashlib.sha256(TOKEN.encode()).digest())
-    token += bytes(-len(token) % 8) + struct.pack('<qq', 0, 0)
-    tokens = struct.pack('<BB6x', 1, 1) + token + bytes(15 * len(token))
+    """api_record_t with one token for each role."""
+    tokens = struct.pack('<BB6x', 1, len(TOKENS))
+    for role, secret in TOKENS.items():
+        token = struct.pack('<17s65s65sB32s', secret[-16:].encode(), role.encode(), b'Test',
+                            ('view', 'control', 'admin').index(role) + 1, hashlib.sha256(secret.encode()).digest())
+        tokens += token + bytes(-len(token) % 8) + struct.pack('<qq', 0, 0)
+    tokens += bytes((16 - len(TOKENS)) * (len(tokens) - 8) // len(TOKENS))
     record = struct.pack('<II', 0x49504B4A, 1) + tokens
     return record + struct.pack('<I', zlib.crc32(record)) + bytes(4)
 

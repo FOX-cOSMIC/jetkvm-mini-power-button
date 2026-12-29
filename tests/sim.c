@@ -461,6 +461,23 @@ esp_err_t nvs_get_blob(nvs_handle_t nvs, const char *key, void *data, size_t *le
     return ESP_OK;
 }
 
+/* Only the KVM deletes something. */
+esp_err_t nvs_erase_key(nvs_handle_t nvs, const char *key)
+{
+    (void)nvs;
+    char where[60] = "";
+    if (sim.faulty) (void)snprintf(where, sizeof(where), "KVM deletes \"%s\"", key);
+    const int f = FAULT(where, "!power cut just before", "!power cut just after", "!fails");
+    if (f == 1) power_cut(running->device, 1000);
+    if (f == 3) return ESP_FAIL;
+    const int at = record_of(key);
+    if (at < 0) return ESP_ERR_NVS_NOT_FOUND;
+    struct flash *mine = flash();
+    mine->record[at] = mine->record[--mine->records];
+    if (f == 2) power_cut(running->device, 1000);
+    return ESP_OK;
+}
+
 /* ---- The relay ---- */
 
 static void relay_opens(void)

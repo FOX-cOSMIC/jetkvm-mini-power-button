@@ -55,7 +55,10 @@ static bool s_chosen;
 static int s_battery = -1; /* the paired finger's, from the last contact */
 static pb_command_t s_command;
 static uint32_t s_presses;
+static bool s_once; /* the caller of this press may send its call again */
 static char s_last_press[16];
+static const char *s_action; /* of the last press, NULL: before this start of the KVM, so nobody knows which */
+static int64_t s_press_ended_us = -1; /* -1: before this start of the KVM, so nobody knows when */
 static const char *s_last_setup = "";
 static atomic_bool s_stop_search;
 static esp_timer_handle_t s_job_timer;
@@ -80,6 +83,14 @@ static esp_err_t save(const char *name, const void *data, size_t size)
     if (error == ESP_OK) error = nvs_commit(nvs);
     nvs_close(nvs);
     return error;
+}
+
+static void forget_record(const char *name)
+{
+    nvs_handle_t nvs;
+    if (nvs_open("power_button", NVS_READWRITE, &nvs) != ESP_OK) return;
+    if (nvs_erase_key(nvs, name) == ESP_OK) (void)nvs_commit(nvs);
+    nvs_close(nvs);
 }
 
 static bool load(const char *name, void *data, size_t size)
@@ -123,20 +134,20 @@ typedef struct {
     char text[sizeof(s_last_press)];
 } result_t;
 
-/* Call with the lock held. */
-static void set_last_press(const char *text)
+/* Call with the lock held. False when a restart will forget it. */
+static bool set_last_press(const char *text)
 {
     result_t result = { .presses = s_presses };
     (void)strlcpy(s_last_press, text, sizeof(s_last_press));
     (void)strlcpy(result.text, text, sizeof(result.text));
-    (void)save("result", &result, sizeof(result));
+    return save("result", &result, sizeof(result)) == ESP_OK;
 }
 
 static void forget_task(void *arg)
 {
     (void)arg;
     lock();
-    if (s_phase == PHASE_IDLE) set_last_press("");
+    if (s_phase == PHASE_IDLE) (void)set_last_press("");
     unlock();
     vTaskDelete(NULL);
 }
@@ -249,7 +260,7 @@ static const char *pair_chosen(const pb_target_t *target)
         lock();
         if (target->kind == PB_TARGET_RELAY) s_has_pending = false;
         unlock();
-        if (target->kind == PB_TARGET_RELAY) (void)save_target("pending", &(pb_target_t){ 0 });
+        if (target->kind == PB_TARGET_RELAY) forget_record("pending");
         return refusal(target, &report, "hold-button");
     }
     if (report.result != PB_RESULT_DONE) return "not-reached";
@@ -285,7 +296,7 @@ static void setup_task(void *arg)
     const char *outcome = "";
     lock();
     const bool search = s_phase == PHASE_SEARCHING;
-    set_last_press(""); /* it may be about another button */
+    (void)set_last_press(""); /* it may be about another button */
     unlock();
     if (search && !pb_client_search(&RADIO, SEARCH_MS, &s_stop_search, on_found)) outcome = "no-bluetooth";
     lock();
@@ -373,15 +384,19 @@ static void press_task(void *arg)
         [PB_RESULT_NOT_PRESSED] = "not-pressed",
         [PB_RESULT_UNKNOWN] = "unclear",
     };
-    pb_report_t report;
+    pb_report_t report = { .result = PB_RESULT_NOT_PRESSED, .battery = -1 };
     /* If the KVM restarts in the middle of the press, nobody knows how it ended. */
     lock();
-    set_last_press("unclear");
+    const bool saved = set_last_press("unclear");
     unlock();
-    pb_client_press(&s_target, &s_command, &RADIO, DEADLINE_MS + s_command.hold_ms, &report);
+    /* Without its number on flash, the same call would press again after a
+     * restart. A person's tap never comes twice, and has to work all the same. */
+    if (saved || !s_once) pb_client_press(&s_target, &s_command, &RADIO, DEADLINE_MS + s_command.hold_ms, &report);
+    else ESP_LOGE(TAG, "the flash does not take the number of the press: not pressed");
     log_result("press", &report);
     lock();
-    set_last_press(report.result == PB_RESULT_REFUSED ? refusal(&s_target, &report, "refused") : TEXT[report.result]);
+    (void)set_last_press(report.result == PB_RESULT_REFUSED ? refusal(&s_target, &report, "refused") : TEXT[report.result]);
+    s_press_ended_us = esp_timer_get_time();
     if (report.battery >= 0) s_battery = report.battery;
     (void)esp_timer_start_once(s_forget_timer, RESULT_KEPT_MS * 1000ULL);
     end_job();
@@ -389,7 +404,8 @@ static void press_task(void *arg)
     vTaskDelete(NULL);
 }
 
-const char *jetkvm_power_button_press(const char *action)
+/* presses: what the caller takes for the number of presses, NULL when it does not say. */
+static const char *press(const char *action, const uint32_t *presses)
 {
     const bool is_long = strcmp(action, "power-long") == 0;
     if (!is_long && strcmp(action, "power-short") != 0) return "Unknown power action";
@@ -397,28 +413,52 @@ const char *jetkvm_power_button_press(const char *action)
     lock();
     if (!s_configured) {
         error = "No power button is set up";
+    } else if (presses != NULL && *presses != s_presses) {
+        error = "The number of presses has changed";
     } else if (s_phase == PHASE_IDLE) {
         s_command = (pb_command_t){
             .op = is_long ? PB_OP_LONG : PB_OP_SHORT,
             .hold_ms = is_long ? LONG_MS : SHORT_MS,
             .id = (((uint64_t)esp_random() << 32) | esp_random()) | 1U,
         };
-        s_last_press[0] = '\0';
-        s_last_setup = "";
-        s_found_count = 0;
-        (void)esp_timer_stop(s_forget_timer);
-        error = start(PHASE_PRESSING, press_task);
-        if (error == NULL) s_presses++;
+        s_once = presses != NULL;
+        error = start(PHASE_PRESSING, press_task); /* the task waits for the lock */
+        if (error == NULL) {
+            s_presses++;
+            s_action = is_long ? "power-long" : "power-short";
+            s_last_press[0] = '\0';
+            s_last_setup = "";
+            s_found_count = 0;
+            (void)esp_timer_stop(s_forget_timer);
+        }
     }
     unlock();
     return error;
 }
 
-/* ---- For the panel ---- */
+const char *jetkvm_power_button_press(const char *action) { return press(action, NULL); }
+
+const char *jetkvm_power_button_press_once(const char *action, uint32_t presses) { return press(action, &presses); }
+
+/* ---- For the panel and for AI agents ---- */
+
+static const char *const PHASE[] = { "idle", "searching", "pairing", "pressing" };
+
+void jetkvm_power_button_state(jetkvm_power_button_state_t *state)
+{
+    lock();
+    *state = (jetkvm_power_button_state_t){ .paired = s_configured, .phase = PHASE[s_phase], .presses = s_presses, .seconds_ago = -1 };
+    /* While it presses, "unclear" only stands by for a restart. */
+    if (s_phase != PHASE_PRESSING) (void)strlcpy(state->last_press, s_last_press, sizeof(state->last_press));
+    if (s_phase == PHASE_PRESSING || s_last_press[0] != '\0') state->action = s_action;
+    if (state->last_press[0] != '\0' && s_press_ended_us >= 0) {
+        state->seconds_ago = (int32_t)((esp_timer_get_time() - s_press_ended_us) / 1000000);
+    }
+    unlock();
+}
 
 void jetkvm_power_button_describe(char *json, size_t size)
 {
-    static const char *const PHASE[] = { "idle", "searching", "pairing", "pressing" };
     static const char *const STATE[] = { "ready", "hold-button", "switch-mode", "password" };
     char id[ID_LEN];
     lock();
