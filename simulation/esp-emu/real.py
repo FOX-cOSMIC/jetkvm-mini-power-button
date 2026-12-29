@@ -465,7 +465,11 @@ class RealMini(RadioChip, Kvm):
         if not before:
             return None
         real, own = (last - first for last, first in zip(clock[-1], before[-1]))
-        return ('stopped', [self.LINK]) if 0 <= own < real / 3 else None
+        if not 0 <= own < real / 3:
+            return None
+        if any('CPU 0: sdio_read' in text for _, text in self.log[start:]):  # the task that waits there, so no second fault
+            self.may_say = (*self.may_say, 'Task watchdog got triggered')
+        return 'stopped', [self.LINK]
 
     async def close(self):
         self.fault = ''
